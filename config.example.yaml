@@ -1,0 +1,183 @@
+# 目标 B 站账号 UID（单 UID 场景）
+bilibili_uid: 123456
+
+# 多 UID 场景（启用时会与 bilibili_uid 合并去重）
+bilibili_uids:
+  - 123456
+  - 234567
+
+# 可选：B 站 Cookie（建议至少包含 SESSDATA；用于降低 412 风控概率）
+bilibili_cookie: ""
+
+# 贴吧吧名（例如："python"）
+tieba_name: "吧名"
+
+# 发帖目标频道（例如：直播讨论 / 真情实感 / 二创分享）
+tieba_channel: "直播讨论"
+
+# 发送模式：tieba_post（网页发帖）/ tieba_chat（模拟器 App 聊天频道）
+tieba_delivery_mode: "tieba_post"
+
+# 发帖标题模板：支持 {author} {date} {dynamic_id}
+tieba_title_template: "B站动态同步 {date}"
+
+# 发帖内容模板：支持 {text} {author} {time_only} {time} {url} {dynamic_id}
+tieba_body_template: "作者：{author}\n时间点：{time_only}\n\n{text}"
+
+# 是否启用直播开播推送（检测到离线->开播时触发）
+enable_live_push: true
+
+# 首次检测时如果目标已在开播，是否立即推送一次
+live_push_on_first_seen_live: true
+
+# 直播推送模板：支持 {author} {title} {room_url} {uid} {room_id} {time} {time_only}
+live_push_template: "作者：{author}\n时间点：{time_only}\n\n开播了：{title}"
+
+# 是否启用下播推送（检测到开播->下播时触发）
+enable_live_offline_push: true
+
+# 下播推送模板：支持 {author} {title} {room_url} {uid} {room_id} {time} {time_only}
+# 另外支持：{live_start_time} {peak_online} {last_online} {peak_contrib_score} {last_contrib_score} {total_contrib_increase}
+live_offline_push_template: "作者：{author}\n时间点：{time_only}\n\n下播了：{title}\n本场开播：{live_start_time}\n最高同接：{peak_online}\n营收贡献值峰值(前50榜score)：{peak_contrib_score}\n营收贡献累计总和(本场增量)：{total_contrib_increase}"
+
+# 是否启用动态轮询抓取（关闭后不抓取新动态）
+enable_dynamic_polling: true
+
+# 群聊 AI 自动回复（识别前缀消息，如 QM 你好）
+enable_ai_reply: false
+ai_trigger_prefix: "QM"
+ai_api_url: "https://api.deepseek.com/chat/completions"
+ai_api_key: ""
+ai_model: "deepseek-chat"
+ai_system_prompt: "你是贴吧群聊助手，请用简洁、友好的中文回复。"
+# 短期聊天记忆：保留最近 N 轮对话（每轮=用户一条+AI一条）
+ai_short_memory_enabled: true
+ai_short_memory_turns: 8
+# 复读模式：当群里出现连续相同消息达到阈值时，机器人自动跟读一次
+ai_echo_repeat_enabled: true
+ai_echo_repeat_min_count: 3
+# 发送节流：关闭则不额外等待；开启后按秒数控制机器人每条消息最小发送间隔
+ai_send_interval_enabled: false
+ai_send_interval_sec: 0.0
+# 关键词捕捉：每 N 轮强制做一次 UI 回退读取（值越小越灵敏，越大越省资源）
+ai_ui_fallback_every_n: 3
+# 复读检测最小检查间隔（秒），降低对主发送链路的影响
+ai_echo_repeat_check_interval_sec: 2.5
+# 日程问答触发关键词（即使没有 QM 前缀也可触发）
+ai_schedule_trigger_keywords:
+  - "日程"
+  - "日程表"
+  - "开播安排"
+  - "直播时间"
+  - "今天谁播"
+  - "今晚谁播"
+# 直播应收/同接类问题触发关键词（即使没有 QM 前缀也可触发）
+ai_live_metric_trigger_keywords:
+  - "同接"
+  - "应收"
+  - "收益"
+  - "营收"
+  - "这场直播"
+  - "上一场直播"
+ai_live_audio_trigger_keywords:
+  - "直播内容"
+  - "在讲什么"
+  - "刚刚说了什么"
+  - "总结"
+  - "概括"
+  - "复盘"
+ai_sensitive_words: []
+ai_ignore_senders: []
+ai_temperature: 0.7
+ai_max_tokens: 200
+ai_poll_interval_sec: 1
+ai_http_timeout_sec: 18
+ai_http_retries: 3
+# AI 回复 worker 的单次读取超时与重试（用于群聊回复主链路，建议更激进以降低等待）
+ai_worker_timeout_sec: 10
+ai_worker_retries: 1
+# 是否启用“AI 自动决定是否联网搜索”
+ai_web_search_enabled: true
+# 联网搜索超时（秒）
+ai_web_search_timeout_sec: 12
+# 联网搜索最多采样条数
+ai_web_search_max_results: 3
+# 可选：联网搜索代理（为空则沿用 ai_schedule_proxy）
+ai_web_search_proxy: null
+# AI 判定是否联网的超时（秒）
+ai_web_decide_timeout_sec: 10
+# 日程抓取源（按顺序尝试）
+ai_schedule_urls:
+  - "https://asoulcalendar.com/api/lives"
+  - "https://asoulcalendar.com/latest"
+  - "https://asoulcalendar.com/calendar"
+  - "https://asoulcalendar.com/"
+# 可选：日程抓取代理（例如 Clash 默认 http://127.0.0.1:7890）
+ai_schedule_proxy: null
+# 日程抓取超时秒数
+ai_schedule_timeout_sec: 15
+
+# 粉丝统计（按小时抓取，用于 AI 回答粉丝数/变化量）
+ai_fans_enabled: true
+ai_fans_interval_sec: 3600
+ai_fans_exclude_uids: []
+ai_fans_exclude_names:
+  - "青羽"
+# 可选：手动绑定 UID 到成员名，避免 AI 将成员名对应错位
+ai_fans_uid_aliases:
+  "672328094": "Diana"
+  "672353429": "Bella"
+  "672342685": "Eileen"
+  "3537115310721181": "Sino"
+  "3537115310721781": "Xinyi"
+ai_fans_timeout_sec: 12
+# Danmakus 直播指标查询超时和重试（用于应收/同接问题）
+ai_live_metric_timeout_sec: 15
+ai_live_metric_retries: 2
+
+# 直播音频转写摘要（可选：需要 ffmpeg + faster-whisper）
+enable_live_audio_summary: false
+live_audio_segment_sec: 30
+live_audio_gap_sec: 2.0
+live_audio_ffmpeg_path: "ffmpeg"
+live_audio_whisper_model: "base"
+live_audio_whisper_device: "cpu"
+live_audio_whisper_compute_type: "int8"
+live_audio_whisper_language: "zh"
+live_audio_whisper_beam_size: 1
+live_audio_room_timeout_sec: 25
+live_audio_room_idle_sec: 15
+live_audio_retention_hours: 12
+live_audio_context_segments: 6
+live_audio_context_max_chars: 2000
+live_audio_log_path: "live_audio_log.txt"
+
+# Playwright 持久化用户数据目录（用于保存登录态）
+playwright_user_data_dir: ".playwright"
+
+# 可选：指定系统浏览器通道（推荐 Windows 使用 msedge）
+# 可选值示例："msedge"、"chrome"
+playwright_channel: "msedge"
+
+# Appium + 模拟器配置（tieba_chat 模式使用）
+appium_server_url: "http://127.0.0.1:4723"
+android_device_name: "Android Emulator"
+android_platform_version: null
+android_udid: null
+android_adb_path: null
+android_send_tap_x: null
+android_send_tap_y: null
+# 发送按钮相对坐标（0~1，基于当前窗口分辨率）；设置后优先于绝对坐标。
+android_send_tap_rx: null
+android_send_tap_ry: null
+tieba_app_package: "com.baidu.tieba"
+tieba_app_activity: "com.baidu.tieba.tblauncher.MainTabActivity"
+
+# SQLite 数据库文件
+sqlite_path: "state.db"
+
+# 抓取条数（建议 10-30）
+fetch_limit: 5
+
+# 单次最多发帖数（首次建议 1，避免历史动态刷屏）
+max_posts_per_run: 1

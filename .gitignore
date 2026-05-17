@@ -1,0 +1,32 @@
+.playwright/
+.playwright_danmaku/
+playwright_profile/
+__pycache__/
+*.pyc
+.venv/
+venv/
+state.db
+state.db-shm
+state.db-wal
+config.yaml
+
+# Runtime and local session data
+live_audio_archive/
+live_audio_log.txt
+tieba_session/
+chat_record_*.txt
+chat_dump_*.txt
+
+# Local outputs and diagnostics
+release/
+*.zip
+tieba_post_failed_*.html
+tieba_post_failed_*.png
+window_dump*.xml
+
+# OS/editor noise
+.vscode/
+Thumbs.db
+*.log
+.schedule_cache_*.txt
+tmp_*.py
