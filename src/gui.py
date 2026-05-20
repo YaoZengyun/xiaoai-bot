@@ -42,6 +42,7 @@ except Exception:
 try:
     from .config import AppConfig, get_target_uids, load_config
     from .main import _ask_ai_reply
+    from .tieba_poster import build_bilibili_cookie_from_profile, init_playwright_profile
     from .storage import StateStore
 except ImportError:
     # Support running as a script: `python src/gui.py`.
@@ -53,6 +54,7 @@ except ImportError:
         sys.path.insert(0, str(_PROJECT_ROOT))
     from src.config import AppConfig, get_target_uids, load_config
     from src.main import _ask_ai_reply
+    from src.tieba_poster import build_bilibili_cookie_from_profile, init_playwright_profile
     from src.storage import StateStore
 
 
@@ -147,6 +149,8 @@ class BotGui:
         self._oneshot_running = False
         self._adb_fix_running = False
         self._net_fix_running = False
+        self._bilibili_login_running = False
+        self._bilibili_sync_running = False
         self._controls_layout_mode = ""
         self._resize_after_id: str | None = None
         self._ai_chat_busy = False
@@ -233,13 +237,13 @@ class BotGui:
     def _build_ui(self) -> None:
         self.root.configure(padx=10, pady=10)
         self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(2, weight=3)
-        self.root.rowconfigure(3, weight=1)
-        self.root.rowconfigure(4, weight=2)
+        self.root.rowconfigure(2, weight=4)
+        self.root.rowconfigure(3, weight=2)
 
         top = ttk.LabelFrame(self.root, text="配置与参数", style="Section.TLabelframe", padding=12)
-        top.grid(row=0, column=0, sticky="ew")
+        top.grid(row=0, column=0, sticky="nsew")
         top.columnconfigure(1, weight=1)
+        top.rowconfigure(5, weight=1)
 
         ttk.Label(top, text="配置文件", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.entry_config = ttk.Entry(top, textvariable=self.config_path_var)
@@ -315,8 +319,9 @@ class BotGui:
         # AI 提示词输入框
         ttk.Label(top, text="AI 提示词", style="Card.TLabel").grid(row=5, column=0, sticky="w", padx=(0, 8), pady=(10, 0))
         prompt_input_frame = ttk.Frame(top)
-        prompt_input_frame.grid(row=5, column=1, sticky="ew", pady=(10, 0))
+        prompt_input_frame.grid(row=5, column=1, sticky="nsew", pady=(10, 0))
         prompt_input_frame.columnconfigure(0, weight=1)
+        prompt_input_frame.rowconfigure(0, weight=1)
         self.text_ai_prompt = tk.Text(
             prompt_input_frame,
             height=6,
@@ -325,7 +330,7 @@ class BotGui:
             borderwidth=1,
             font=("Microsoft YaHei UI", 10),
         )
-        self.text_ai_prompt.grid(row=0, column=0, sticky="ew")
+        self.text_ai_prompt.grid(row=0, column=0, sticky="nsew")
         prompt_scroll = ttk.Scrollbar(prompt_input_frame, orient="vertical", command=self.text_ai_prompt.yview)
         prompt_scroll.grid(row=0, column=1, sticky="ns")
         self.text_ai_prompt.configure(yscrollcommand=prompt_scroll.set)
@@ -342,15 +347,23 @@ class BotGui:
         cookie_actions.grid(row=4, column=2, padx=(8, 0), pady=(10, 0), sticky="e")
         self.btn_save_cookie = ttk.Button(cookie_actions, text="保存Cookie", command=self._save_bili_cookie_to_config, style="Secondary.TButton")
         self.btn_save_cookie.pack(side="left")
+        self.btn_start_login = ttk.Button(cookie_actions, text="启动登录", command=self.start_bilibili_login, style="Secondary.TButton")
+        self.btn_start_login.pack(side="left", padx=(6, 0))
+        self.btn_check_risk = ttk.Button(cookie_actions, text="检查风控", command=self.check_bilibili_risk, style="Secondary.TButton")
+        self.btn_check_risk.pack(side="left", padx=(6, 0))
+        self.btn_sync_cookie = ttk.Button(cookie_actions, text="同步Cookie", command=self.sync_bilibili_cookie, style="Secondary.TButton")
+        self.btn_sync_cookie.pack(side="left", padx=(6, 0))
         self.btn_clear_cookie = ttk.Button(cookie_actions, text="清空Cookie", command=self._clear_bili_cookie, style="Secondary.TButton")
         self.btn_clear_cookie.pack(side="left", padx=(6, 0))
 
         self.controls = ttk.LabelFrame(self.root, text="运行控制", style="Section.TLabelframe", padding=(12, 8, 12, 10))
         self.controls.grid(row=1, column=0, sticky="ew")
         self.controls.columnconfigure(0, weight=1)
+        self.controls.columnconfigure(1, weight=1)
 
         self.controls_actions = ttk.Frame(self.controls)
         self.controls_actions.grid(row=0, column=0, sticky="ew")
+        self.controls_actions.columnconfigure(0, weight=1)
 
         self.lbl_status = ttk.Label(self.controls, textvariable=self.status_var, style="Status.TLabel")
         self.lbl_status.grid(row=0, column=1, sticky="e", padx=(12, 0))
@@ -434,7 +447,7 @@ class BotGui:
         self._apply_controls_layout(force=True)
 
         log_frame = ttk.LabelFrame(self.root, text="运行日志", style="Section.TLabelframe", padding=(10, 8, 10, 10))
-        log_frame.grid(row=2, column=0, sticky="nsew")
+        log_frame.grid(row=2, column=0, sticky="nsew", pady=(8, 8))
         log_frame.rowconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
 
@@ -458,7 +471,7 @@ class BotGui:
         self.log_text.configure(yscrollcommand=scrollbar.set)
 
         qm_frame = ttk.LabelFrame(self.root, text="QM识别区", style="Section.TLabelframe", padding=(10, 6, 10, 10))
-        qm_frame.grid(row=3, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        qm_frame.grid(row=3, column=0, sticky="nsew", pady=(0, 8))
         qm_frame.rowconfigure(0, weight=1)
         qm_frame.columnconfigure(0, weight=1)
 
@@ -526,34 +539,40 @@ class BotGui:
             self.controls_actions.columnconfigure(i, weight=0)
 
         if mode == "wide":
-            self.controls_actions.grid(row=0, column=0, sticky="w")
+            self.controls_actions.grid(row=0, column=0, sticky="ew")
             self.lbl_status.grid(row=0, column=1, sticky="e", padx=(12, 0))
             for idx, w in enumerate(self._control_widgets):
+                self.controls_actions.columnconfigure(idx, weight=0)
                 w.grid(row=0, column=idx, padx=(0, 8), pady=(2, 2), sticky="w")
             return
 
         if mode == "medium":
-            self.controls_actions.grid(row=0, column=0, sticky="w")
+            self.controls_actions.grid(row=0, column=0, sticky="ew")
             self.lbl_status.grid(row=0, column=1, sticky="e", padx=(12, 0))
             row0 = self._control_widgets[:7]
             row1 = self._control_widgets[7:]
             for idx, w in enumerate(row0):
+                self.controls_actions.columnconfigure(idx, weight=0)
                 w.grid(row=0, column=idx, padx=(0, 8), pady=(2, 2), sticky="w")
             for idx, w in enumerate(row1):
+                self.controls_actions.columnconfigure(idx, weight=0)
                 w.grid(row=1, column=idx, padx=(0, 8), pady=(2, 2), sticky="w")
             return
 
-        self.controls_actions.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.controls_actions.grid(row=0, column=0, columnspan=2, sticky="ew")
         self.lbl_status.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
         row0 = self._control_widgets[:4]
         row1 = self._control_widgets[4:8]
         row2 = self._control_widgets[8:]
         for idx, w in enumerate(row0):
-            w.grid(row=0, column=idx, padx=(0, 8), pady=(2, 2), sticky="w")
+            self.controls_actions.columnconfigure(idx, weight=1, uniform="controls")
+            w.grid(row=0, column=idx, padx=(0, 8), pady=(2, 2), sticky="ew")
         for idx, w in enumerate(row1):
-            w.grid(row=1, column=idx, padx=(0, 8), pady=(2, 2), sticky="w")
+            self.controls_actions.columnconfigure(idx, weight=1, uniform="controls")
+            w.grid(row=1, column=idx, padx=(0, 8), pady=(2, 2), sticky="ew")
         for idx, w in enumerate(row2):
-            w.grid(row=2, column=idx, padx=(0, 8), pady=(2, 2), sticky="w")
+            self.controls_actions.columnconfigure(idx, weight=1, uniform="controls")
+            w.grid(row=2, column=idx, padx=(0, 8), pady=(2, 2), sticky="ew")
 
     def _setup_tooltips(self) -> None:
         HoverTip(self.entry_config, "选择或输入 config.yaml 的完整路径")
@@ -568,6 +587,8 @@ class BotGui:
         HoverTip(self.chk_show_key, "切换 API Key 明文/隐藏显示")
         HoverTip(self.entry_bili_cookie, "填写 B 站 Cookie（建议至少包含 SESSDATA）")
         HoverTip(self.btn_save_cookie, "将上方 Cookie 保存到当前配置文件")
+        HoverTip(self.btn_start_login, "打开 B 站登录页并使用当前 profile 登录，适合手动扫码/验证码登录")
+        HoverTip(self.btn_check_risk, "在 profile 下打开直播页并保存截图/HTML 以便排查风控页面")
         HoverTip(self.btn_clear_cookie, "一键清空 Cookie 并写回配置文件")
         HoverTip(self.text_ai_prompt, "AI 回复的系统提示词（如人设/风格/角色等，写入 ai_system_prompt）")
         HoverTip(self.btn_save_prompt, "将上方提示词写入配置文件（ai_system_prompt）")
@@ -602,6 +623,155 @@ class BotGui:
             return
         self.bili_cookie_var.set("")
         self._save_bili_cookie_to_config()
+
+    def start_bilibili_login(self) -> None:
+        cfg = self._validate_config_path()
+        if cfg is None:
+            return
+
+        if self._bilibili_login_running:
+            return
+
+        self._bilibili_login_running = True
+        self.btn_start_login.configure(state="disabled")
+        self.status_var.set("正在启动 B 站登录...")
+        self._append_log("[gui][bilibili-login] 启动登录流程...\n")
+
+        def worker() -> None:
+            ok = False
+            synced_cookie = ""
+            try:
+                cfg_data = load_config(cfg)
+                user_data_dir = getattr(cfg_data, "live_danmaku_user_data_dir", None) or getattr(cfg_data, "playwright_user_data_dir", ".playwright_danmaku")
+                preferred_channel = getattr(cfg_data, "playwright_channel", None)
+                self._log_queue.put(f"[gui][bilibili-login] 使用 profile: {user_data_dir}\n")
+                init_playwright_profile(user_data_dir, preferred_channel=preferred_channel, open_url="https://passport.bilibili.com/login")
+                try:
+                    synced_cookie = build_bilibili_cookie_from_profile(user_data_dir, preferred_channel=preferred_channel) or ""
+                except Exception as e:
+                    self._log_queue.put(f"[gui][bilibili-login] 同步 Cookie 失败：{e}\n")
+                self._log_queue.put("[gui][bilibili-login] 登录流程结束，profile 已保存。\n")
+                ok = True
+            except Exception as e:
+                self._log_queue.put(f"[gui][bilibili-login] 登录流程失败：{e}\n")
+
+            def finish() -> None:
+                self._bilibili_login_running = False
+                self.btn_start_login.configure(state="normal")
+                self.status_var.set("B站登录完成" if ok else "B站登录失败")
+                if ok:
+                    if synced_cookie:
+                        self.bili_cookie_var.set(synced_cookie)
+                        try:
+                            self._save_bili_cookie_to_config()
+                        except Exception:
+                            pass
+                        self._append_log("[gui] 已从 profile 同步 B站 Cookie\n")
+                    messagebox.showinfo("B站登录", "已打开登录浏览器；完成登录后回到打开的终端按回车保存 profile。")
+                else:
+                    messagebox.showerror("B站登录失败", "无法启动登录流程，请查看日志。")
+
+            self.root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def sync_bilibili_cookie(self) -> None:
+        cfg_path = self._validate_config_path()
+        if cfg_path is None:
+            return
+        if self._bilibili_sync_running:
+            return
+
+        self._bilibili_sync_running = True
+        self.btn_sync_cookie.configure(state="disabled")
+        self.status_var.set("正在同步 B站 Cookie...")
+
+        def worker() -> None:
+            ok = False
+            synced_cookie = ""
+            try:
+                cfg_data = load_config(cfg_path)
+                user_data_dir = getattr(cfg_data, "live_danmaku_user_data_dir", None) or getattr(cfg_data, "playwright_user_data_dir", ".playwright_danmaku")
+                preferred_channel = getattr(cfg_data, "playwright_channel", None)
+                synced_cookie = build_bilibili_cookie_from_profile(user_data_dir, preferred_channel=preferred_channel) or ""
+                if synced_cookie:
+                    ok = True
+            except Exception as e:
+                self._log_queue.put(f"[gui][bilibili-sync] 同步 Cookie 失败：{e}\n")
+
+            def finish() -> None:
+                self._bilibili_sync_running = False
+                self.btn_sync_cookie.configure(state="normal")
+                if ok:
+                    self.bili_cookie_var.set(synced_cookie)
+                    try:
+                        self._save_bili_cookie_to_config()
+                    except Exception:
+                        pass
+                    self.status_var.set("Cookie 已同步")
+                    self._append_log("[gui] 已从 profile 同步 B站 Cookie\n")
+                    messagebox.showinfo("同步完成", "已从 profile 同步 B站 Cookie。")
+                else:
+                    self.status_var.set("Cookie 同步失败")
+                    messagebox.showerror("同步失败", "未能从 profile 读取 Cookie，请先完成登录。")
+
+            self.root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def check_bilibili_risk(self) -> None:
+        cfg_path = self._validate_config_path()
+        if cfg_path is None:
+            return
+
+        if getattr(self, "_bilibili_check_running", False):
+            return
+
+        self._bilibili_check_running = True
+        self.btn_check_risk.configure(state="disabled")
+        self.status_var.set("正在检查 B站风控...")
+        self._append_log("[gui][bilibili-check] 开始检查风控并截取快照...\n")
+
+        def worker() -> None:
+            ok = False
+            snapshot_png = ""
+            snapshot_html = ""
+            try:
+                cfg = load_config(cfg_path)
+                user_data_dir = getattr(cfg, "live_danmaku_user_data_dir", None) or getattr(cfg, "playwright_user_data_dir", ".playwright_danmaku")
+                open_url = getattr(cfg, "live_danmaku_room_url", None) or getattr(cfg, "live_room_url", None) or "https://live.bilibili.com/"
+                from src.tieba_poster import _open_persistent_context, _save_debug_snapshot
+                from playwright.sync_api import sync_playwright
+
+                with sync_playwright() as p:
+                    ctx = _open_persistent_context(p, user_data_dir, preferred_channel=getattr(cfg, "playwright_channel", None))
+                    page = ctx.new_page()
+                    page.goto(open_url, wait_until="domcontentloaded")
+                    page.wait_for_timeout(1500)
+                    png, html = _save_debug_snapshot(page, "bilibili_risk_snapshot")
+                    snapshot_png = png
+                    snapshot_html = html
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
+                ok = True
+            except Exception as e:
+                self._log_queue.put(f"[gui][bilibili-check] 失败：{e}\n")
+
+            def finish() -> None:
+                self._bilibili_check_running = False
+                self.btn_check_risk.configure(state="normal")
+                self.status_var.set("B站风控检查完成" if ok else "B站风控检查失败")
+                if ok:
+                    msg = f"已保存快照：\nPNG: {snapshot_png or '(无)'}\nHTML: {snapshot_html or '(无)'}"
+                    messagebox.showinfo("检查完成", msg)
+                else:
+                    messagebox.showerror("检查失败", "检查过程中发生错误，查看日志以获取详情。")
+
+            self.root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _close_settings_window(self) -> None:
         if self.settings_window is not None and self.settings_window.winfo_exists():
@@ -778,11 +948,30 @@ class BotGui:
                         ai_handler = _noop_ai_reply
                     if danmaku_sender_cls is None:
                         raise RuntimeError("LiveDanmakuAutoSender 未成功导入")
+                    def _risk_cb(reason: str) -> bool:
+                        try:
+                            self._append_log(f"[live-danmaku] 风控提示：{reason}")
+                        except Exception:
+                            pass
+                        try:
+                            # auto-open login page when risk detected
+                            self.start_bilibili_login()
+                        except Exception:
+                            pass
+                        try:
+                            return messagebox.askyesno(
+                                "检测到可能的风控/验证",
+                                f"{reason}\n\n已尝试打开登录页，请完成登录后点击\"是\"继续尝试发送。",
+                            )
+                        except Exception:
+                            return False
+
                     danmaku_sender = danmaku_sender_cls(
                         cfg,
                         store,
                         ai_reply_fn=ai_handler,
                         log_fn=self._queue_live_danmaku_log,
+                        risk_callback=_risk_cb,
                     )
                 except Exception as e:
                     tb = traceback.format_exc()
@@ -1800,14 +1989,9 @@ class BotGui:
             return
         try:
             text = cfg.read_text(encoding="utf-8")
-            m = re.search(r"^\s*bilibili_cookie\s*:\s*(.*)$", text, flags=re.MULTILINE)
-            if not m:
-                self.bili_cookie_var.set("")
-                return
-            raw = (m.group(1) or "").strip()
-            if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
-                raw = raw[1:-1]
-            self.bili_cookie_var.set(raw)
+            data = yaml.safe_load(text) or {}
+            raw = str((data or {}).get("bilibili_cookie", "") or "")
+            self.bili_cookie_var.set(raw.strip())
         except Exception as e:
             if not silent:
                 messagebox.showerror("读取失败", f"读取配置中的 Cookie 失败：\n{e}")
@@ -1825,7 +2009,7 @@ class BotGui:
             text = cfg.read_text(encoding="utf-8")
             if re.search(r"^\s*bilibili_cookie\s*:\s*.*$", text, flags=re.MULTILINE):
                 text = re.sub(
-                    r"^\s*bilibili_cookie\s*:\s*.*$",
+                    r"^\s*bilibili_cookie\s*:\s*.*(?:\n[ \t]+.*)*",
                     replacement,
                     text,
                     count=1,

@@ -32,6 +32,7 @@ from .live_audio import LiveAudioMonitor, build_live_audio_context, is_live_audi
 from .live_danmaku_sender import LiveDanmakuAutoSender
 from .live_fetcher import BiliLiveFetchError, fetch_live_statuses
 from .models import BiliDynamic
+from .tieba_poster import build_bilibili_cookie_from_profile, init_playwright_profile
 from .storage import StateStore
 from .utils import fmt_date, fmt_time
 
@@ -253,23 +254,65 @@ def _send_web_payload(
 
 def _send_chat_payload(cfg, body: str) -> None:
     from .tieba_chat_sender import send_chat_message
+    # Split long body into multiple chat messages only when necessary.
+    # Tieba chat input box is limited to about 200 chars, so keep each chunk safely below that.
+    max_chunk = min(180, max(100, int(getattr(cfg, "tieba_chat_max_chunk_chars", 180) or 180)))
 
-    send_chat_message(
-        appium_server_url=cfg.appium_server_url,
-        device_name=cfg.android_device_name,
-        platform_version=cfg.android_platform_version,
-        udid=cfg.android_udid,
-        adb_path=cfg.android_adb_path,
-        send_tap_x=cfg.android_send_tap_x,
-        send_tap_y=cfg.android_send_tap_y,
-        send_tap_rx=cfg.android_send_tap_rx,
-        send_tap_ry=cfg.android_send_tap_ry,
-        app_package=cfg.tieba_app_package,
-        app_activity=cfg.tieba_app_activity,
-        tieba_name=cfg.tieba_name,
-        channel_name=cfg.tieba_channel,
-        message=body,
-    )
+    body_text = (body or "")
+    # If total body is short enough, send as a single chat message.
+    if len(body_text) <= max_chunk:
+        send_chat_message(
+            appium_server_url=cfg.appium_server_url,
+            device_name=cfg.android_device_name,
+            platform_version=cfg.android_platform_version,
+            udid=cfg.android_udid,
+            adb_path=cfg.android_adb_path,
+            send_tap_x=cfg.android_send_tap_x,
+            send_tap_y=cfg.android_send_tap_y,
+            send_tap_rx=cfg.android_send_tap_rx,
+            send_tap_ry=cfg.android_send_tap_ry,
+            app_package=cfg.tieba_app_package,
+            app_activity=cfg.tieba_app_activity,
+            tieba_name=cfg.tieba_name,
+            channel_name=cfg.tieba_channel,
+            message=body_text,
+        )
+        return
+
+    # Prefer splitting on paragraph/newline boundaries when possible for long texts.
+    parts: list[str] = []
+    for para in body_text.splitlines():
+        if not para:
+            parts.append("")
+            continue
+        p = para
+        while p:
+            parts.append(p[:max_chunk])
+            p = p[max_chunk:]
+
+    if not parts:
+        parts = [body_text]
+
+    for i, part in enumerate(parts):
+        send_chat_message(
+            appium_server_url=cfg.appium_server_url,
+            device_name=cfg.android_device_name,
+            platform_version=cfg.android_platform_version,
+            udid=cfg.android_udid,
+            adb_path=cfg.android_adb_path,
+            send_tap_x=cfg.android_send_tap_x,
+            send_tap_y=cfg.android_send_tap_y,
+            send_tap_rx=cfg.android_send_tap_rx,
+            send_tap_ry=cfg.android_send_tap_ry,
+            app_package=cfg.tieba_app_package,
+            app_activity=cfg.tieba_app_activity,
+            tieba_name=cfg.tieba_name,
+            channel_name=cfg.tieba_channel,
+            message=part,
+        )
+        # small delay between parts to allow UI to process
+        if i < len(parts) - 1:
+            time.sleep(0.6)
 
 
 def _send_delivery_targets(
@@ -1418,6 +1461,72 @@ def _is_ignored_sender(sender: str, ignore_list: list[str]) -> bool:
     return False
 
 
+def _is_favorability_query(prompt: str, cfg) -> bool:
+    keyword = str(getattr(cfg, "ai_favorability_query_keyword", "查询小艾好感度") or "").strip()
+    if not keyword:
+        return False
+    return keyword in (prompt or "")
+
+
+def _compute_favorability_delta(prompt: str, cfg) -> int:
+    text = (prompt or "").strip()
+    if not text:
+        return 0
+    base_delta = int(getattr(cfg, "ai_favorability_base_delta", 1) or 1)
+    pos_delta = int(getattr(cfg, "ai_favorability_positive_delta", 2) or 2)
+    neg_delta = int(getattr(cfg, "ai_favorability_negative_delta", 2) or 2)
+    min_delta = int(getattr(cfg, "ai_favorability_min_delta", -5) or -5)
+    max_delta = int(getattr(cfg, "ai_favorability_max_delta", 5) or 5)
+    positive_keywords = [
+        str(k).strip()
+        for k in (getattr(cfg, "ai_favorability_positive_keywords", None) or [])
+        if str(k).strip()
+    ]
+    negative_keywords = [
+        str(k).strip()
+        for k in (getattr(cfg, "ai_favorability_negative_keywords", None) or [])
+        if str(k).strip()
+    ]
+    pos_hits = 0
+    neg_hits = 0
+    for k in dict.fromkeys(positive_keywords):
+        if k in text:
+            pos_hits += 1
+    for k in dict.fromkeys(negative_keywords):
+        if k in text:
+            neg_hits += 1
+    delta = base_delta + (pos_hits * pos_delta) - (neg_hits * neg_delta)
+    if delta < min_delta:
+        return min_delta
+    if delta > max_delta:
+        return max_delta
+    return delta
+
+
+def _favorability_level(score: int) -> tuple[str, str]:
+    if score >= 15:
+        return ("很高", "语气更亲切、热情，适当使用鼓励和表扬")
+    if score >= 5:
+        return ("较高", "语气友好、积极，愿意多解释")
+    if score <= -15:
+        return ("很低", "语气疏离、简短，避免主动延展")
+    if score <= -5:
+        return ("偏低", "语气冷淡、克制，回复简短")
+    return ("一般", "语气中性、礼貌")
+
+
+def _build_favorability_context(score: int, interactions: int, level: str, tone_hint: str) -> str:
+    return (
+        f"好感度: {score} (等级: {level}, 互动次数: {interactions})\n"
+        f"回复语气指引: {tone_hint}\n"
+    )
+
+
+def _build_favorability_query_reply(sender_label: str, score: int, interactions: int, level: str) -> str:
+    name = (sender_label or "你").strip() or "你"
+    return f"{name}，小艾对你的好感度是 {score}（{level}），互动次数 {interactions}。"
+
+
 def _extract_schedule_lines_from_html(raw_html: str) -> list[str]:
     if not raw_html:
         return []
@@ -1882,7 +1991,10 @@ def _send_chat_message_via_smoke_channel(
             chunks.append(buf)
         return chunks
 
-    chunks = [message.strip()] if single_shot else _split_chat_chunks(message, max_len=120, min_len=20)
+    max_chunk = min(220, max(80, int(getattr(cfg, "tieba_chat_max_chunk_chars", 180) or 180)))
+    min_chunk = max(20, int(max_chunk / 3))
+    chunk_interval = max(0.2, float(getattr(cfg, "tieba_chat_chunk_interval_sec", 0.8) or 0.8))
+    chunks = [message.strip()] if single_shot else _split_chat_chunks(message, max_len=max_chunk, min_len=min_chunk)
     if len(chunks) > 1:
         print(f"[tieba-chat] 长消息分段发送：{len(chunks)} 段")
 
@@ -1909,7 +2021,7 @@ def _send_chat_message_via_smoke_channel(
                 )
                 sent = True
                 if idx < len(chunks):
-                    time.sleep(0.45)
+                    time.sleep(chunk_interval)
                 break
             except Exception as e:
                 last_err = e
@@ -1923,6 +2035,43 @@ def _send_chat_message_via_smoke_channel(
 
     if last_err is not None and len(chunks) == 0:
         raise RuntimeError(f"聊天发送失败：{last_err}")
+
+
+def _write_bilibili_cookie_to_config(config_path: str | Path, cookie: str) -> None:
+    cfg_path = Path(config_path).expanduser()
+    escaped = cookie.replace("\\", "\\\\").replace('"', '\\"')
+    replacement = f'bilibili_cookie: "{escaped}"'
+    text = cfg_path.read_text(encoding="utf-8")
+    if re.search(r"^\s*bilibili_cookie\s*:\s*.*$", text, flags=re.MULTILINE):
+        text = re.sub(
+            r"^\s*bilibili_cookie\s*:\s*.*(?:\n[ \t]+.*)*",
+            replacement,
+            text,
+            count=1,
+            flags=re.MULTILINE,
+        )
+    else:
+        if not text.endswith("\n"):
+            text += "\n"
+        text += replacement + "\n"
+    cfg_path.write_text(text, encoding="utf-8")
+
+
+def cmd_sync_bilibili_cookie(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    user_data_dir = getattr(cfg, "live_danmaku_user_data_dir", None) or getattr(cfg, "playwright_user_data_dir", ".playwright_danmaku")
+    preferred_channel = getattr(cfg, "playwright_channel", None)
+    cookie = build_bilibili_cookie_from_profile(user_data_dir, preferred_channel=preferred_channel)
+    if not cookie:
+        print("[bili] 未读取到可用 Cookie，请先完成登录。")
+        return 2
+    try:
+        _write_bilibili_cookie_to_config(args.config, cookie)
+    except Exception as e:
+        print(f"[bili] 写入配置失败：{e}")
+        return 3
+    print("[bili] 已从 profile 同步 Cookie 到 config.yaml")
+    return 0
 
 
 def _fetch_live_contribution_score(uid: int, room_id: str | None, cookie: str | None) -> int:
@@ -2067,6 +2216,124 @@ def cmd_init_tieba_session(args: argparse.Namespace) -> int:
     from .tieba_poster import init_tieba_session
 
     init_tieba_session(cfg.playwright_user_data_dir, preferred_channel=cfg.playwright_channel)
+    return 0
+
+
+def _fill_first_visible_input(page, selectors: list[str], value: str) -> bool:
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            if loc.count() == 0:
+                continue
+            target = loc.first
+            if not target.is_visible():
+                continue
+            try:
+                target.click(timeout=1500)
+            except Exception:
+                pass
+            try:
+                target.fill(value, timeout=2500)
+                return True
+            except Exception:
+                try:
+                    target.type(value, delay=20)
+                    return True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return False
+
+
+def _click_first_visible_input(page, selectors: list[str]) -> bool:
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            if loc.count() == 0:
+                continue
+            target = loc.first
+            if not target.is_visible():
+                continue
+            try:
+                target.click(timeout=2500)
+                return True
+            except Exception:
+                try:
+                    target.click(timeout=2500, force=True)
+                    return True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return False
+
+
+def cmd_init_bilibili_session(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    from getpass import getpass
+    from playwright.sync_api import sync_playwright
+    from .tieba_poster import _open_persistent_context
+
+    user_data_dir = getattr(cfg, "live_danmaku_user_data_dir", None) or getattr(cfg, "playwright_user_data_dir", ".playwright_danmaku")
+    username = (getattr(args, "username", "") or "").strip()
+    password = getattr(args, "password", None)
+    if not username:
+        username = input("请输入 B 站账号/手机号: ").strip()
+    if not password:
+        password = getpass("请输入 B 站密码: ")
+
+    print(f"[bilibili-login] 使用 profile: {user_data_dir}")
+    with sync_playwright() as p:
+        ctx = _open_persistent_context(p, user_data_dir, preferred_channel=cfg.playwright_channel)
+        page = ctx.new_page()
+        page.goto("https://passport.bilibili.com/login", wait_until="domcontentloaded", timeout=20000)
+        page.wait_for_timeout(1500)
+
+        _click_first_visible_input(page, [
+            "text=密码登录",
+            "button:has-text('密码登录')",
+            "a:has-text('密码登录')",
+            "text=账号密码登录",
+        ])
+
+        _fill_first_visible_input(page, [
+            "input[placeholder*='手机号']",
+            "input[placeholder*='账号']",
+            "input[name='username']",
+            "input[name='account']",
+            "input[type='text']",
+        ], username)
+        _fill_first_visible_input(page, [
+            "input[placeholder*='密码']",
+            "input[name='password']",
+            "input[type='password']",
+        ], password)
+
+        _click_first_visible_input(page, [
+            "button:has-text('登录')",
+            "button[type='submit']",
+            "text=登录",
+        ])
+
+        page.wait_for_timeout(4000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=8000)
+        except Exception:
+            pass
+
+        try:
+            cookies = ctx.cookies()
+            bilibili_cookies = [c for c in cookies if "bilibili" in str(c.get("domain", "")).lower() or "hdslb" in str(c.get("domain", "")).lower()]
+            print(f"[bilibili-login] 当前 profile 里检测到 {len(bilibili_cookies)} 个 B 站相关 cookie。")
+        except Exception:
+            print("[bilibili-login] 已提交登录动作，请确认浏览器中是否仍需验证码/滑块。")
+
+        print("如果还在验证码/滑块页面，请先完成它；完成后回到终端按回车退出并保存 profile。")
+        try:
+            input()
+        finally:
+            ctx.close()
     return 0
 
 
@@ -2427,7 +2694,24 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
             print("[live-danmaku] 已启用，但直播音频转写未开启，自动弹幕链路不会触发。")
         else:
             try:
-                live_danmaku_sender = LiveDanmakuAutoSender(cfg, store, ai_reply_fn=_ask_ai_reply)
+                def _risk_cb(reason: str) -> bool:
+                    print(f"[live-danmaku] 检测到可能的风控/未登录：{reason}")
+                    try:
+                        user_data_dir = getattr(cfg, "live_danmaku_user_data_dir", None) or getattr(cfg, "playwright_user_data_dir", ".playwright_danmaku")
+                        preferred_channel = getattr(cfg, "playwright_channel", None)
+                        print("[live-danmaku] 正在打开登录页，请在浏览器完成登录。")
+                        init_playwright_profile(user_data_dir, preferred_channel=preferred_channel, open_url="https://passport.bilibili.com/login")
+                    except Exception as e:
+                        print(f"[live-danmaku] 启动登录失败：{e}")
+                        return False
+                    return True
+
+                live_danmaku_sender = LiveDanmakuAutoSender(
+                    cfg,
+                    store,
+                    ai_reply_fn=_ask_ai_reply,
+                    risk_callback=_risk_cb,
+                )
                 if live_audio_monitor is not None:
                     live_audio_monitor._segment_callback = live_danmaku_sender.enqueue
                 print("[live-danmaku] 已接入直播音频转写触发链路。")
@@ -2569,10 +2853,12 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
             schedule_triggers = [
                 x.strip() for x in list(getattr(cfg, "ai_schedule_trigger_keywords", []) or []) if str(x).strip()
             ]
+            favor_query_keyword = str(getattr(cfg, "ai_favorability_query_keyword", "查询小艾好感度") or "").strip()
             extra_trigger_keywords = list(
                 dict.fromkeys(
                     list(getattr(cfg, "ai_sensitive_words", []) or [])
                     + schedule_triggers
+                    + ([favor_query_keyword] if favor_query_keyword else [])
                 )
             )
 
@@ -2716,11 +3002,83 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                             time.sleep(poll_sec)
                             continue
 
+                    favor_enabled = bool(getattr(cfg, "ai_favorability_enabled", True))
+                    favor_score = 0
+                    favor_interactions = 0
+                    favor_level = "一般"
+                    favor_tone_hint = "语气中性、礼貌"
+                    if favor_enabled:
+                        sender_token = _normalize_sender_token(sender_label) or "unknown"
+                        now_ts = int(time.time())
+                        min_score = int(getattr(cfg, "ai_favorability_min_score", -30) or -30)
+                        max_score = int(getattr(cfg, "ai_favorability_max_score", 30) or 30)
+                        max_senders = [
+                            _normalize_sender_token(x)
+                            for x in (getattr(cfg, "ai_favorability_max_senders", None) or [])
+                            if str(x).strip()
+                        ]
+                        if sender_token in max_senders:
+                            favor_score, favor_interactions = store.set_favorability(
+                                sender_token,
+                                max_score,
+                                now_ts,
+                            )
+                            favor_level, favor_tone_hint = _favorability_level(favor_score)
+                        elif _is_favorability_query(prompt, cfg):
+                            favor_score, favor_interactions = store.update_favorability(
+                                sender_token,
+                                0,
+                                now_ts,
+                                min_score=min_score,
+                                max_score=max_score,
+                            )
+                            favor_level, _ = _favorability_level(favor_score)
+                            reply = _build_favorability_query_reply(
+                                sender_label,
+                                favor_score,
+                                favor_interactions,
+                                favor_level,
+                            )
+                            reply = _stylize_digits_non_numeric(reply)
+                            try:
+                                with appium_lock:
+                                    _apply_send_interval()
+                                    _send_chat_message_via_smoke_channel(
+                                        cfg,
+                                        reply,
+                                        max_attempts=2,
+                                        single_shot=True,
+                                    )
+                                    _mark_sent_now()
+                                store.mark_replied_chat_message(fingerprint, int(time.time()))
+                            except Exception as send_err:
+                                print(f"[ai-reply][favorability-send-failed] {send_err}")
+                            time.sleep(poll_sec)
+                            continue
+                        else:
+                            delta = _compute_favorability_delta(prompt, cfg)
+                            favor_score, favor_interactions = store.update_favorability(
+                                sender_token,
+                                delta,
+                                now_ts,
+                                min_score=min_score,
+                                max_score=max_score,
+                            )
+                            favor_level, favor_tone_hint = _favorability_level(favor_score)
+
                     # 按“只传一次”语义，在调用 AI 前先落库占位，避免同内容重复传给 AI。
                     # 粉丝数问题允许重复提问，不写入去重名单。
                     if not is_fans_query:
                         store.mark_replied_chat_message(fingerprint, int(time.time()))
                     time_context = _build_ai_time_context()
+                    favor_context = ""
+                    if favor_enabled:
+                        favor_context = _build_favorability_context(
+                            favor_score,
+                            favor_interactions,
+                            favor_level,
+                            favor_tone_hint,
+                        )
                     schedule_context = ""
                     fans_context = ""
                     live_metric_context = ""
@@ -2826,6 +3184,7 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                     ai_user_message = (
                         f"{time_context}\n"
                         f"发送者ID: {sender_label}\n"
+                        f"{favor_context}"
                         f"用户消息: {prompt}"
                         f"{schedule_context}"
                         f"{fans_context}"
@@ -3374,6 +3733,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p1 = sub.add_parser("init-tieba-session", help="打开浏览器手动登录贴吧并保存会话")
     p1.set_defaults(func=cmd_init_tieba_session)
+
+    p1b = sub.add_parser("init-bilibili-session", help="用账号密码登录 B 站并保存到长期 profile")
+    p1b.add_argument("--username", default="", help="B 站账号或手机号；不填则交互输入")
+    p1b.add_argument("--password", default="", help="B 站密码；不填则交互输入")
+    p1b.set_defaults(func=cmd_init_bilibili_session)
+
+    p1c = sub.add_parser("sync-bilibili-cookie", help="从 Playwright profile 同步 B站 Cookie 到配置文件")
+    p1c.set_defaults(func=cmd_sync_bilibili_cookie)
 
     p2 = sub.add_parser("run-once", help="抓取一次并同步新动态")
     p2.set_defaults(func=cmd_run_once)

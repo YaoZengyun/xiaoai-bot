@@ -106,6 +106,16 @@ class StateStore:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS favorability (
+                    sender_token TEXT PRIMARY KEY,
+                    score INTEGER NOT NULL,
+                    interactions INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS fan_stats_hourly (
                     uid INTEGER NOT NULL,
                     snapshot_hour INTEGER NOT NULL,
@@ -526,6 +536,91 @@ class StateStore:
         if row is None:
             return None
         return (int(row[0]), int(row[1]), str(row[2] or ""))
+
+    def get_favorability(self, sender_token: str) -> tuple[int, int]:
+        token = str(sender_token or "").strip()
+        if not token:
+            return (0, 0)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT score, interactions
+                FROM favorability
+                WHERE sender_token = ?
+                LIMIT 1;
+                """,
+                (token,),
+            ).fetchone()
+        if row is None:
+            return (0, 0)
+        return (int(row[0]), int(row[1]))
+
+    def update_favorability(
+        self,
+        sender_token: str,
+        delta: int,
+        updated_at: int,
+        min_score: int | None = None,
+        max_score: int | None = None,
+    ) -> tuple[int, int]:
+        token = str(sender_token or "").strip()
+        if not token:
+            return (0, 0)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT score, interactions
+                FROM favorability
+                WHERE sender_token = ?
+                LIMIT 1;
+                """,
+                (token,),
+            ).fetchone()
+            score = int(row[0]) if row else 0
+            interactions = int(row[1]) if row else 0
+            score += int(delta)
+            interactions += 1
+            if min_score is not None:
+                score = max(int(min_score), score)
+            if max_score is not None:
+                score = min(int(max_score), score)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO favorability(sender_token, score, interactions, updated_at)
+                VALUES (?, ?, ?, ?);
+                """,
+                (token, int(score), int(interactions), int(updated_at)),
+            )
+        return (int(score), int(interactions))
+
+    def set_favorability(
+        self,
+        sender_token: str,
+        score: int,
+        updated_at: int,
+    ) -> tuple[int, int]:
+        token = str(sender_token or "").strip()
+        if not token:
+            return (0, 0)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT interactions
+                FROM favorability
+                WHERE sender_token = ?
+                LIMIT 1;
+                """,
+                (token,),
+            ).fetchone()
+            interactions = int(row[0]) if row else 0
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO favorability(sender_token, score, interactions, updated_at)
+                VALUES (?, ?, ?, ?);
+                """,
+                (token, int(score), int(interactions), int(updated_at)),
+            )
+        return (int(score), int(interactions))
 
     def has_daily_schedule_posted(self, post_date: str) -> bool:
         with self._connect() as conn:

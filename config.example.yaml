@@ -24,6 +24,10 @@ tieba_title_template: "B站动态同步 {date}"
 # 发帖内容模板：支持 {text} {author} {time_only} {time} {url} {dynamic_id}
 tieba_body_template: "作者：{author}\n时间点：{time_only}\n\n{text}"
 
+# 聊天分段发送设置（tieba_chat 模式）
+tieba_chat_max_chunk_chars: 180
+tieba_chat_chunk_interval_sec: 0.8
+
 # 是否启用直播开播推送（检测到离线->开播时触发）
 enable_live_push: true
 
@@ -71,6 +75,60 @@ ai_schedule_trigger_keywords:
   - "直播时间"
   - "今天谁播"
   - "今晚谁播"
+# 小艾好感度模块（互动次数 + 互动好坏调整）
+ai_favorability_enabled: true
+ai_favorability_query_keyword: "查询小艾好感度"
+ai_favorability_min_score: -30
+ai_favorability_max_score: 30
+ai_favorability_max_senders:
+  - "青羽"
+ai_favorability_base_delta: 1
+ai_favorability_positive_delta: 2
+ai_favorability_negative_delta: 2
+ai_favorability_min_delta: -5
+ai_favorability_max_delta: 5
+ai_favorability_positive_keywords:
+  - "谢谢"
+  - "感谢"
+  - "喜欢"
+  - "爱"
+  - "厉害"
+  - "牛"
+  - "赞"
+  - "可爱"
+  - "贴贴"
+  - "抱抱"
+  - "好棒"
+  - "支持"
+  - "辛苦了"
+  - "太强了"
+  - "太好了"
+  - "开心"
+  - "感动"
+  - "respect"
+  - "love"
+  - "nice"
+ai_favorability_negative_keywords:
+  - "滚"
+  - "傻"
+  - "笨"
+  - "垃圾"
+  - "烦"
+  - "讨厌"
+  - "恶心"
+  - "闭嘴"
+  - "蠢"
+  - "废物"
+  - "爬"
+  - "脑残"
+  - "菜"
+  - "破防"
+  - "拉胯"
+  - "别吵"
+  - "无语"
+  - "举报"
+  - "hate"
+  - "trash"
 # 直播应收/同接类问题触发关键词（即使没有 QM 前缀也可触发）
 ai_live_metric_trigger_keywords:
   - "同接"

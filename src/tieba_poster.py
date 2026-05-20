@@ -85,6 +85,47 @@ def init_playwright_profile(user_data_dir: str, preferred_channel: str | None = 
             ctx.close()
 
 
+def _build_cookie_string_from_context(context: BrowserContext) -> str | None:
+    try:
+        cookies = context.cookies()
+    except Exception:
+        return None
+
+    allowed_names = {"SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"}
+    collected: list[tuple[str, str]] = []
+    for cookie in cookies or []:
+        try:
+            name = str(cookie.get("name") or "").strip()
+            value = str(cookie.get("value") or "").strip()
+            domain = str(cookie.get("domain") or "").lower()
+        except Exception:
+            continue
+        if not name or not value:
+            continue
+        if name in allowed_names or "bilibili" in domain or "hdslb" in domain:
+            collected.append((name, value))
+
+    if not collected:
+        return None
+    return "; ".join(f"{k}={v}" for k, v in collected)
+
+
+def build_bilibili_cookie_from_profile(user_data_dir: str, preferred_channel: str | None = None) -> str | None:
+    """Extract Bilibili cookies from a persistent Playwright profile.
+
+    Returns a cookie string if available, otherwise None.
+    """
+    with sync_playwright() as p:
+        ctx = _open_persistent_context(p, user_data_dir, preferred_channel=preferred_channel)
+        try:
+            return _build_cookie_string_from_context(ctx)
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+
 def _goto_bar_post_page(page: Page, tieba_name: str) -> None:
     # 用户可能传入“xxx吧”，实际 kw 需要去掉末尾“吧”。
     normalized = tieba_name.strip()

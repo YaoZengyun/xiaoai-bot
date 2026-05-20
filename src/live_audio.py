@@ -563,7 +563,6 @@ class LiveAudioMonitor:
                         captured_at=captured_at,
                         room_title=room_title or display_name,
                         room_url=room_url,
-                        display_name=display_name,
                         transcript=transcript,
                     )
                 except Exception as e:

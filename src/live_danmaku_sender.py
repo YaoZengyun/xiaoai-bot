@@ -27,6 +27,25 @@ def _truncate_danmaku(text: str, max_chars: int) -> str:
     return normalized[:max_chars].rstrip()
 
 
+def _merge_cookie_strings(*cookie_strings: str | None) -> str | None:
+    merged: dict[str, str] = {}
+    for cookie_str in cookie_strings:
+        normalized = _normalize_text(cookie_str)
+        if not normalized:
+            continue
+        for part in normalized.split(";"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k:
+                merged[k] = v
+    if not merged:
+        return None
+    return "; ".join(f"{k}={v}" for k, v in merged.items())
+
+
 def _build_transcript_hash(uid: int, room_url: str, transcript: str) -> str:
     raw = f"{int(uid)}\n{_normalize_text(room_url)}\n{_normalize_text(transcript)}"
     return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()
@@ -76,6 +95,56 @@ def _click_first_visible(page: Page, selectors: list[str], timeout_ms: int = 150
             return False
 
 
+def _sync_danmaku_to_tieba_chat(cfg: Any, message: str) -> None:
+    channel = _normalize_text(getattr(cfg, "tieba_channel", None))
+    if not channel:
+        return
+
+    from .tieba_chat_sender import send_chat_message
+
+    send_chat_message(
+        appium_server_url=cfg.appium_server_url,
+        device_name=cfg.android_device_name,
+        platform_version=cfg.android_platform_version,
+        udid=cfg.android_udid,
+        adb_path=cfg.android_adb_path,
+        send_tap_x=cfg.android_send_tap_x,
+        send_tap_y=cfg.android_send_tap_y,
+        send_tap_rx=cfg.android_send_tap_rx,
+        send_tap_ry=cfg.android_send_tap_ry,
+        app_package=cfg.tieba_app_package,
+        app_activity=cfg.tieba_app_activity,
+        tieba_name=cfg.tieba_name,
+        channel_name=channel,
+        message=message,
+    )
+
+
+def _build_cookie_string_from_context(context: Any) -> str | None:
+    try:
+        cookies = context.cookies()
+    except Exception:
+        return None
+
+    allowed_names = {"SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"}
+    collected: list[tuple[str, str]] = []
+    for cookie in cookies or []:
+        try:
+            name = str(cookie.get("name") or "").strip()
+            value = str(cookie.get("value") or "").strip()
+            domain = str(cookie.get("domain") or "").lower()
+        except Exception:
+            continue
+        if not name or not value:
+            continue
+        if name in allowed_names or "bilibili" in domain or "hdslb" in domain:
+            collected.append((name, value))
+
+    if not collected:
+        return None
+    return "; ".join(f"{k}={v}" for k, v in collected)
+
+
 class LiveDanmakuAutoSender:
     def __init__(
         self,
@@ -83,6 +152,7 @@ class LiveDanmakuAutoSender:
         store: Any,
         ai_reply_fn: Callable[..., str] | None = None,
         log_fn: Callable[[str], None] | None = None,
+        risk_callback: Callable[[str], bool] | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
@@ -101,8 +171,18 @@ class LiveDanmakuAutoSender:
         self._ai_timeout_sec = max(5, int(getattr(cfg, "live_danmaku_ai_timeout_sec", 15) or 15))
         self._ai_retries = max(1, int(getattr(cfg, "live_danmaku_ai_retries", 1) or 1))
         self._use_api = bool(getattr(cfg, "live_danmaku_use_api", True))
-        self._cookie_str = _normalize_text(getattr(cfg, "live_danmaku_cookie", None)) or None
+        self._cookie_str = _merge_cookie_strings(
+            getattr(cfg, "bilibili_cookie", None),
+            getattr(cfg, "live_danmaku_cookie", None),
+        )
+        try:
+            if self._cookie_str:
+                cfg.live_danmaku_cookie = self._cookie_str
+        except Exception:
+            pass
         self._log_fn = log_fn
+        # risk_callback(reason_str) -> bool (True = user confirmed continue / fallback, False = abort)
+        self._risk_callback = risk_callback
 
         if self._enabled:
             self._thread = threading.Thread(target=self._worker, daemon=True)
@@ -216,6 +296,12 @@ class LiveDanmakuAutoSender:
 
         sent = False
         self._log(f"发送中：uid={uid} 文本={candidate}")
+        if self._use_api and not self._cookie_str:
+            try:
+                self._ensure_context()
+                self._sync_cookie_from_context()
+            except Exception:
+                pass
         # prefer API sending when enabled and cookie provided
         if self._use_api and self._cookie_str:
             try:
@@ -225,6 +311,10 @@ class LiveDanmakuAutoSender:
 
         if not sent:
             self._send_to_room(room_url, candidate)
+        try:
+            _sync_danmaku_to_tieba_chat(self.cfg, candidate)
+        except Exception as e:
+            self._log(f"同步到贴吧频道失败：{e}")
         room_id = room_url.rsplit("/", 1)[-1].strip() or None
         self.store.mark_live_danmaku_event(uid, room_id, transcript_hash, candidate, now_ts)
         self._log(f"uid={uid} 已发送：{candidate}")
@@ -278,10 +368,50 @@ class LiveDanmakuAutoSender:
             try:
                 self._playwright = sync_playwright().start()
                 self._context = _open_persistent_context(self._playwright, user_data_dir, preferred_channel=preferred_channel)
+                if self._cookie_str:
+                    try:
+                        self._context.add_cookies([
+                            {"name": k, "value": v, "domain": ".bilibili.com", "path": "/"}
+                            for k, v in self._parse_cookie(self._cookie_str).items()
+                        ])
+                    except Exception:
+                        pass
+                self._sync_cookie_from_context()
                 self._page = self._context.new_page()
                 return self._page
             except Error as e:
                 raise LiveDanmakuError(f"无法启动浏览器：{e}") from e
+
+    def _handle_detected_risk(self, reason: str) -> bool:
+        """Handle detected risk condition.
+
+        If a `risk_callback` is configured, call it with `reason` and return its boolean result.
+        Otherwise log the reason and return False (do not continue).
+        """
+        try:
+            self._log(f"检测到风控/异常：{reason}")
+        except Exception:
+            pass
+        if self._risk_callback is None:
+            return False
+        try:
+            return bool(self._risk_callback(reason))
+        except Exception:
+            return False
+
+    def _sync_cookie_from_context(self) -> None:
+        if self._context is None:
+            return
+        if self._cookie_str and "SESSDATA=" in self._cookie_str and "bili_jct=" in self._cookie_str:
+            return
+        cookie_str = _build_cookie_string_from_context(self._context)
+        if not cookie_str:
+            return
+        self._cookie_str = cookie_str
+        try:
+            self.cfg.live_danmaku_cookie = cookie_str
+        except Exception:
+            pass
 
     def _send_to_room(self, room_url: str, text: str) -> None:
         target = _normalize_text(room_url)
@@ -298,16 +428,65 @@ class LiveDanmakuAutoSender:
         except Exception as e:
             raise LiveDanmakuError(f"打开直播间失败：{e}") from e
 
+        # if redirected to login, trigger risk handler
+        try:
+            current_url = (page.url or "").lower()
+        except Exception:
+            current_url = ""
+        if current_url and ("passport.bilibili.com" in current_url or "account.bilibili.com" in current_url):
+            if not self._handle_detected_risk(f"页面跳转至登录: {current_url}"):
+                raise LiveDanmakuError("检测到登录页，可能需要先完成登录。")
+
+        # basic heuristic: scan page HTML for common risk/verification keywords
+        try:
+            try:
+                content = (page.content() or "").lower()
+            except Exception:
+                content = ""
+            if content:
+                risk_keywords = [
+                    "验证码",
+                    "滑块",
+                    "请验证",
+                    "风控",
+                    "人机",
+                    "异常",
+                    "行为异常",
+                    "限制",
+                    "封禁",
+                    "请求过于频繁",
+                    "检测到异常",
+                    "请先验证",
+                    "账号异常",
+                    "please verify",
+                    "verify",
+                    "captcha",
+                    "geetest",
+                ]
+                for kw in risk_keywords:
+                    if kw in content:
+                        if not self._handle_detected_risk(f"页面包含关键词: {kw}"):
+                            raise LiveDanmakuError("检测到可能的风控页面或验证要求，请人工处理后重试。")
+                        break
+        except LiveDanmakuError:
+            raise
+        except Exception:
+            pass
+
         input_candidates = [
             "textarea",
             "textarea[placeholder*='发']",
+            "textarea[placeholder*='弹幕']",
             "input[placeholder*='发']",
+            "input[placeholder*='弹幕']",
             "div[contenteditable='true']",
+            "div[contenteditable='true'][role='textbox']",
             "[role='textbox']",
+            "[aria-label*='弹幕']",
         ]
         input_el = _find_first_visible(page, input_candidates)
         if input_el is None:
-            raise LiveDanmakuError("未找到直播间弹幕输入框，可能需要先手动登录或页面结构已变化。")
+            raise LiveDanmakuError("未找到直播间弹幕输入框，可能需要先手动登录、更新 cookie，或页面结构已变化。")
 
         try:
             input_el.click(timeout=2000)
@@ -359,7 +538,7 @@ class LiveDanmakuAutoSender:
                 out[k] = v
         return out
 
-    def send_via_api(self, room_url: str, text: str) -> bool:
+    def send_via_api(self, room_url: str, text: str, allow_risk_callback: bool = True) -> bool:
         """Attempt to send danmaku via Bilibili HTTP API using configured cookie.
 
         Returns True on success, False otherwise.
@@ -419,6 +598,46 @@ class LiveDanmakuAutoSender:
 
         code = int(obj.get("code") if isinstance(obj, dict) and obj.get("code") is not None else -1)
         if code != 0:
+            if code == -101:
+                refreshed_cookie = _merge_cookie_strings(
+                    getattr(self.cfg, "live_danmaku_cookie", None),
+                    getattr(self.cfg, "bilibili_cookie", None),
+                )
+                if refreshed_cookie and refreshed_cookie != self._cookie_str:
+                    self._cookie_str = refreshed_cookie
+                    try:
+                        self.cfg.live_danmaku_cookie = refreshed_cookie
+                    except Exception:
+                        pass
+                    return self.send_via_api(room_url, text, allow_risk_callback=allow_risk_callback)
+                if allow_risk_callback and self._handle_detected_risk("API 返回 -101 (未登录或 Cookie 失效)"):
+                    try:
+                        self._ensure_context()
+                        self._sync_cookie_from_context()
+                    except Exception:
+                        pass
+                    if self._cookie_str:
+                        return self.send_via_api(room_url, text, allow_risk_callback=False)
+                    return False
+            # for other non-zero codes, allow a risk handler to intervene
+            msg_text = None
+            try:
+                if isinstance(obj, dict):
+                    msg_text = str(obj.get("msg") or obj.get("message") or obj)
+                else:
+                    msg_text = str(obj)
+            except Exception:
+                msg_text = str(obj)
+            if allow_risk_callback and self._handle_detected_risk(f"API 返回 code={code} msg={msg_text}"):
+                try:
+                    self._ensure_context()
+                    self._sync_cookie_from_context()
+                except Exception:
+                    pass
+                if self._cookie_str:
+                    return self.send_via_api(room_url, text, allow_risk_callback=False)
+                # user chose to continue / fallback -> return False to let browser send be attempted
+                return False
             raise LiveDanmakuError(f"API 发送失败，返回: {obj}")
 
         return True

@@ -1,0 +1,131 @@
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+
+# 查找系统中支持中文的字体
+chinese_fonts = [font.name for font in fm.fontManager.ttflist if 'CJK' in font.name or 'Hei' in font.name or 'Sim' in font.name or 'Microsoft' in font.name]
+if chinese_fonts:
+    plt.rcParams['font.sans-serif'] = [chinese_fonts[0]] + plt.rcParams['font.sans-serif']
+else:
+    # 若找不到，则尝试几个常见中文字体名
+    plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'WenQuanYi Zen Hei', 'Noto Sans CJK SC', 'DejaVu Sans']
+plt.rcParams['axes.unicode_minus'] = False   # 解决负号显示问题
+from matplotlib.patches import Arc
+
+# ================= 参数设置 =================
+f_o = 120          # 物镜焦距 (mm)
+f_e = 20           # 目镜焦距 (mm)
+L = 140            # 物镜到目镜距离 (mm)
+D_o = 30           # 物镜口径 (mm)
+D_e = 21.8         # 目镜口径 (mm)
+ret_s = 23.33      # 出瞳距离 (目镜后, mm)
+omega_deg = 4      # 物方半视场角 (度)
+omega = np.radians(omega_deg)
+
+# 分划板位置 (物镜后焦面)
+graticule_x = f_o   # =120 mm
+# 出瞳位置
+exit_pupil_x = L + ret_s   # =163.33 mm
+
+# 轴外主光线在分划板上的高度
+h_graticule = f_o * np.tan(omega)   # ≈8.39 mm
+
+# ================= 创建画布 =================
+fig, ax = plt.subplots(figsize=(10, 6))
+ax.set_xlim(-30, 200)
+ax.set_ylim(-25, 25)
+ax.set_xlabel("轴向位置 (mm)")
+ax.set_ylabel("高度 (mm)")
+ax.set_title("开普勒望远镜光路图 (第6题)")
+ax.grid(True, linestyle='--', alpha=0.5)
+ax.axhline(0, color='black', linewidth=0.8)  # 光轴
+
+# ================= 绘制透镜 (简化为带端点的竖线) =================
+# 物镜 (竖直虚线表示主面，弧线示意透镜)
+ax.vlines(0, -D_o/2, D_o/2, colors='blue', linewidth=2, label='物镜框')
+# 加一个简单弧线表示凸透镜
+theta = np.linspace(-np.pi/2, np.pi/2, 50)
+r_lens = D_o/2 * 0.8
+x_lens = 0 + r_lens * np.cos(theta)*0.3   # 轻微凸起
+y_lens = r_lens * np.sin(theta)
+ax.plot(x_lens, y_lens, 'b-', linewidth=1.5)
+
+# 目镜
+ax.vlines(L, -D_e/2, D_e/2, colors='red', linewidth=2, label='目镜框')
+x_lens_e = L + r_lens * np.cos(theta)*0.3
+y_lens_e = r_lens * np.sin(theta)
+ax.plot(x_lens_e, y_lens_e, 'r-', linewidth=1.5)
+
+# 分划板 (竖直短线)
+ax.vlines(graticule_x, -h_graticule*1.1, h_graticule*1.1, colors='green', linestyle='--', linewidth=1.5, label='分划板')
+
+# 出瞳 (圆点)
+ax.plot(exit_pupil_x, 0, 'ko', markersize=6, label='出瞳')
+
+# ================= 绘制光线 =================
+# 1. 轴上边缘光线 (从无穷远轴上点，经过物镜边缘 -> 会聚于分划板中心 -> 经目镜变成平行 -> 会聚于出瞳)
+# 为简化，画两条光线分别经过物镜上下边缘
+
+# 上边缘光线: 进入物镜上边缘 (0, D_o/2)
+x1 = [0, graticule_x, L, exit_pupil_x]
+y1 = [D_o/2, 0, 0, 0]
+ax.plot(x1, y1, 'b-', linewidth=1, alpha=0.7, label='轴上上边缘光线')
+# 下边缘光线: 进入物镜下边缘 (0, -D_o/2)
+x2 = [0, graticule_x, L, exit_pupil_x]
+y2 = [-D_o/2, 0, 0, 0]
+ax.plot(x2, y2, 'b-', linewidth=1, alpha=0.7, label='轴下下边缘光线')
+
+# 2. 轴外主光线 (半视场角 omega)
+# 物方: 从左侧无穷远以角度 omega 射向物镜中心 (0,0)
+# 实际上主光线通过物镜中心，故物方线段为: 从 (-50, -50*tan(omega)) 到 (0,0)
+x_obj_in = np.linspace(-80, 0, 50)
+y_obj_in = x_obj_in * np.tan(omega)   # 正向角度: 上仰
+ax.plot(x_obj_in, y_obj_in, 'c--', linewidth=1.5, label='轴外主光线 (物方)')
+
+# 经过物镜后，主光线射向分划板上 h_graticule 点
+# 物镜后线段: (0,0) -> (graticule_x, h_graticule)
+x_mid = [0, graticule_x]
+y_mid = [0, h_graticule]
+ax.plot(x_mid, y_mid, 'c--', linewidth=1.5)
+
+# 经过目镜后，主光线应通过出瞳中心 (exit_pupil_x, 0)
+# 需要计算从分划板 (graticule_x, h_graticule) 到目镜的入射点 -> 出射方向经过出瞳
+# 利用目镜成像性质: 轴外主光线在目镜后应该变成平行光，且指向出瞳中心。
+# 为简化，直接连接分划板边缘点与出瞳中心，但这样在目镜处有折射，不符合物理。
+# 更好的方法是: 主光线通过目镜中心，然后从出瞳中心射出。
+# 我们直接画出通过目镜中心的光线: (graticule_x, h_graticule) -> (L, 0) -> (exit_pupil_x, 0)
+x_after_obj = [graticule_x, L]
+y_after_obj = [h_graticule, 0]
+ax.plot(x_after_obj, y_after_obj, 'c--', linewidth=1.5)
+
+# 目镜后到出瞳: 从 (L,0) 到 (exit_pupil_x,0) 即为水平线
+x_e_to_pupil = [L, exit_pupil_x]
+y_e_to_pupil = [0, 0]
+ax.plot(x_e_to_pupil, y_e_to_pupil, 'c--', linewidth=1.5)
+
+# 为了更准确体现主光线在目镜中通过中心，实际上分划板到目镜中心再到出瞳中心是折线。
+# 上面已经用两个线段表示了: 分划板→目镜中心，目镜中心→出瞳中心。
+# 但这样做会使光线在目镜中心转折，看起来像折射，可以接受。
+
+# 补充: 轴外光束的上边缘和下边缘? (可选，不画以免杂乱)
+
+# ================= 标注关键位置 =================
+ax.text(0, D_o/2+2, '物镜', ha='center')
+ax.text(L, D_e/2+2, '目镜', ha='center')
+ax.text(graticule_x, -h_graticule-3, '分划板', ha='center')
+ax.text(exit_pupil_x, 1.5, '出瞳', ha='center')
+ax.text(60, 12, f'f_o = {f_o} mm', fontsize=9)
+ax.text(130, 12, f'f_e = {f_e} mm', fontsize=9)
+ax.text(exit_pupil_x+5, 5, f'出瞳距 = {ret_s} mm', fontsize=9)
+ax.text(-70, -15, f'物方半视场角: {omega_deg}°', fontsize=9)
+
+# 画光阑标识: 在物镜框上加双箭头表示孔径光阑
+ax.annotate('', xy=(0, D_o/2+2), xytext=(0, D_o/2-2),
+            arrowprops=dict(arrowstyle='<->', color='gray'))
+ax.annotate('', xy=(0, -D_o/2-2), xytext=(0, -D_o/2+2),
+            arrowprops=dict(arrowstyle='<->', color='gray'))
+ax.text(5, D_o/2+2, '孔径光阑', fontsize=8, color='gray')
+
+ax.legend(loc='upper left', fontsize=8)
+plt.tight_layout()
+plt.show()

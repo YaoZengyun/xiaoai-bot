@@ -72,6 +72,65 @@ class AppConfig(BaseModel):
     ai_schedule_trigger_keywords: List[str] = Field(
         default_factory=lambda: ["日程", "日程表", "开播安排", "直播时间", "今天谁播", "今晚谁播"]
     )
+    ai_favorability_enabled: bool = True
+    ai_favorability_query_keyword: str = "小艾好感度"
+    ai_favorability_min_score: int = -30
+    ai_favorability_max_score: int = 30
+    ai_favorability_max_senders: List[str] = Field(default_factory=lambda: ["青羽qmQAQ"])
+    ai_favorability_base_delta: int = 1
+    ai_favorability_positive_delta: int = 2
+    ai_favorability_negative_delta: int = 2
+    ai_favorability_min_delta: int = -5
+    ai_favorability_max_delta: int = 5
+    ai_favorability_positive_keywords: List[str] = Field(
+        default_factory=lambda: [
+            "谢谢",
+            "感谢",
+            "喜欢",
+            "爱",
+            "厉害",
+            "牛",
+            "赞",
+            "可爱",
+            "贴贴",
+            "抱抱",
+            "好棒",
+            "支持",
+            "辛苦了",
+            "太强了",
+            "太好了",
+            "开心",
+            "感动",
+            "respect",
+            "love",
+            "nice",
+        ]
+    )
+    ai_favorability_negative_keywords: List[str] = Field(
+        default_factory=lambda: [
+            "滚",
+            "傻",
+            "笨",
+            "垃圾",
+            "烦",
+            "讨厌",
+            "恶心",
+            "闭嘴",
+            "蠢",
+            "废物",
+            "爬",
+            "脑残",
+            "菜",
+            "破防",
+            "垃圾",
+            "拉胯",
+            "别吵",
+            "无语",
+            "举报",
+            "hate",
+            "trash",
+        ]
+    )
     ai_live_metric_trigger_keywords: List[str] = Field(
         default_factory=lambda: ["同接", "应收", "收益", "营收", "这场直播", "上一场直播"]
     )
@@ -162,6 +221,10 @@ class AppConfig(BaseModel):
     android_send_tap_ry: Optional[float] = None
     tieba_app_package: str = "com.baidu.tieba"
     tieba_app_activity: str = "com.baidu.tieba.tblauncher.MainTabActivity"
+    # Maximum characters per single chat message when delivering to Tieba chat.
+    # 如果发送长文本到聊天频道，会按此长度拆分为多条发送。
+    tieba_chat_max_chunk_chars: int = 180
+    tieba_chat_chunk_interval_sec: float = 0.8
 
     sqlite_path: str = "state.db"
 
