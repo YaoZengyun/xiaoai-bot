@@ -63,69 +63,6 @@ def init_tieba_session(user_data_dir: str, preferred_channel: str | None = None)
             ctx.close()
 
 
-def init_playwright_profile(user_data_dir: str, preferred_channel: str | None = None, open_url: str = "https://live.bilibili.com/") -> None:
-    """打开一个持久化浏览器上下文，让用户在该 profile 下登录（用于长期登录弹幕发送）。
-
-    使用示例：
-        from src.tieba_poster import init_playwright_profile
-        init_playwright_profile('.playwright_danmaku')
-    """
-    with sync_playwright() as p:
-        ctx = _open_persistent_context(p, user_data_dir, preferred_channel=preferred_channel)
-        page = ctx.new_page()
-
-        page.goto(open_url, wait_until="domcontentloaded")
-        page.wait_for_timeout(1500)
-
-        print(f"请在打开的浏览器中为 profile {user_data_dir} 完成登录（如果需要）。")
-        print("登录完成后，回到此终端按回车继续...")
-        try:
-            input()
-        finally:
-            ctx.close()
-
-
-def _build_cookie_string_from_context(context: BrowserContext) -> str | None:
-    try:
-        cookies = context.cookies()
-    except Exception:
-        return None
-
-    allowed_names = {"SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"}
-    collected: list[tuple[str, str]] = []
-    for cookie in cookies or []:
-        try:
-            name = str(cookie.get("name") or "").strip()
-            value = str(cookie.get("value") or "").strip()
-            domain = str(cookie.get("domain") or "").lower()
-        except Exception:
-            continue
-        if not name or not value:
-            continue
-        if name in allowed_names or "bilibili" in domain or "hdslb" in domain:
-            collected.append((name, value))
-
-    if not collected:
-        return None
-    return "; ".join(f"{k}={v}" for k, v in collected)
-
-
-def build_bilibili_cookie_from_profile(user_data_dir: str, preferred_channel: str | None = None) -> str | None:
-    """Extract Bilibili cookies from a persistent Playwright profile.
-
-    Returns a cookie string if available, otherwise None.
-    """
-    with sync_playwright() as p:
-        ctx = _open_persistent_context(p, user_data_dir, preferred_channel=preferred_channel)
-        try:
-            return _build_cookie_string_from_context(ctx)
-        finally:
-            try:
-                ctx.close()
-            except Exception:
-                pass
-
-
 def _goto_bar_post_page(page: Page, tieba_name: str) -> None:
     # 用户可能传入“xxx吧”，实际 kw 需要去掉末尾“吧”。
     normalized = tieba_name.strip()
@@ -133,92 +70,6 @@ def _goto_bar_post_page(page: Page, tieba_name: str) -> None:
         normalized = normalized[:-1]
     page.goto(f"https://tieba.baidu.com/f?kw={normalized}", wait_until="domcontentloaded")
     page.wait_for_timeout(1200)
-
-
-def _iter_frames(page: Page):
-    # 包含主 frame 与子 frame，避免新版页面把按钮放进 iframe 导致找不到。
-    seen: set[int] = set()
-    for frame in page.frames:
-        fid = id(frame)
-        if fid in seen:
-            continue
-        seen.add(fid)
-        yield frame
-
-
-def _click_first_visible_in_frames(page: Page, selectors: list[str], timeout_ms: int = 2000) -> bool:
-    for frame in _iter_frames(page):
-        for sel in selectors:
-            try:
-                loc = frame.locator(sel)
-                if loc.count() == 0:
-                    continue
-                target = loc.first
-                if not target.is_visible():
-                    continue
-                try:
-                    target.scroll_into_view_if_needed()
-                    target.click(timeout=timeout_ms)
-                except Exception:
-                    target.click(timeout=timeout_ms, force=True)
-                page.wait_for_timeout(600)
-                return True
-            except Exception:
-                continue
-    return False
-
-
-def _click_by_text_in_frames(page: Page, texts: list[str]) -> bool:
-        for frame in _iter_frames(page):
-                try:
-                        clicked = frame.evaluate(
-                                """(targets) => {
-                                        const nodes = Array.from(document.querySelectorAll(
-                                            'button,a,div[role="button"],span[role="button"],div,span'
-                                        ));
-                                        const isVisible = (el) => {
-                                            const style = window.getComputedStyle(el);
-                                            if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
-                                            const rect = el.getBoundingClientRect();
-                                            return rect.width > 0 && rect.height > 0;
-                                        };
-                                        for (const t of targets) {
-                                            for (const el of nodes) {
-                                                const txt = (el.innerText || '').trim();
-                                                if (!txt || txt.indexOf(t) === -1) continue;
-                                                if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-                                                if (!isVisible(el)) continue;
-                                                try { el.scrollIntoView({block: 'center'}); } catch (e) {}
-                                                el.click();
-                                                return true;
-                                            }
-                                        }
-                                        return false;
-                                }""",
-                                texts,
-                        )
-                        if clicked:
-                                page.wait_for_timeout(800)
-                                return True
-                except Exception:
-                        continue
-        return False
-
-
-def _save_debug_snapshot(page: Page, tag: str) -> tuple[str, str]:
-    base = Path.cwd() / tag
-    png_path = str(base.with_suffix(".png"))
-    html_path = str(base.with_suffix(".html"))
-    try:
-        page.screenshot(path=png_path, full_page=True)
-    except Exception:
-        png_path = ""
-    try:
-        html = page.content()
-        Path(html_path).write_text(html, encoding="utf-8")
-    except Exception:
-        html_path = ""
-    return png_path, html_path
 
 
 def _try_click_post_button(page: Page) -> None:
@@ -234,29 +85,15 @@ def _try_click_post_button(page: Page) -> None:
         "#j_head_focus_btn",
         ".j_head_post_btn",
     ]
-    if _click_first_visible_in_frames(page, candidates, timeout_ms=2200):
-        return
-
-    # 兼容按钮/链接 role
-    role_candidates = ["发帖", "发贴", "发表"]
-    for frame in _iter_frames(page):
-        for text in role_candidates:
-            try:
-                btn = frame.get_by_role("button", name=re.compile(text))
-                if btn.count() > 0 and btn.first.is_visible():
-                    btn.first.click(timeout=2200)
-                    page.wait_for_timeout(800)
-                    return
-            except Exception:
-                continue
-            try:
-                link = frame.get_by_role("link", name=re.compile(text))
-                if link.count() > 0 and link.first.is_visible():
-                    link.first.click(timeout=2200)
-                    page.wait_for_timeout(800)
-                    return
-            except Exception:
-                continue
+    for sel in candidates:
+        try:
+            loc = page.locator(sel)
+            if loc.count() > 0:
+                loc.first.click(timeout=1500)
+                page.wait_for_timeout(1000)
+                return
+        except Exception:
+            continue
 
 
 def _fill_post_form(page: Page, title: str, body: str) -> None:
@@ -338,32 +175,35 @@ def _click_submit(page: Page) -> None:
         "#tb_editor_submit",
         "button.post-btn",
         "button.publish-btn",
-        "button:has-text('发送')",
-        "button:has-text('发')",
         "button[aria-label*='发布']",
         "button[aria-label*='发表']",
         "button[type='submit']",
     ]
 
     last_err: Exception | None = None
-    if _click_first_visible_in_frames(page, candidates, timeout_ms=4000):
-        return
-
-    # 兼容 role=button 的文本匹配
-    for frame in _iter_frames(page):
-        for text in ["发布到吧", "发表", "发布", "发帖", "发贴"]:
-            try:
-                btn = frame.get_by_role("button", name=re.compile(text))
-                if btn.count() > 0 and btn.first.is_visible():
-                    btn.first.click(timeout=4000)
-                    page.wait_for_timeout(1200)
+    for sel in candidates:
+        try:
+            loc = page.locator(sel)
+            if loc.count() > 0:
+                target = loc.first
+                try:
+                    # 尝试常规点击
+                    target.scroll_into_view_if_needed()
+                    target.click(timeout=2500)
+                    page.wait_for_timeout(2000)
                     return
-            except Exception as e:
-                last_err = e
-                continue
-
-    if _click_by_text_in_frames(page, ["发布到吧", "发布", "发表", "发帖", "发贴"]):
-        return
+                except Exception:
+                    # 强制点击（可能被覆盖或不可见）
+                    try:
+                        target.click(timeout=2000, force=True)
+                        page.wait_for_timeout(2000)
+                        return
+                    except Exception as e:
+                        last_err = e
+                        continue
+        except Exception as e:
+            last_err = e
+            continue
 
     # 回退：尝试通过 JS 找到常见按钮并触发点击事件
     try:
@@ -374,42 +214,10 @@ def _click_submit(page: Page) -> None:
                   "button[aria-label*='发布']", "button[aria-label*='发表']",
                   "button[type='submit']",
                 ];
-                                for (const s of sel) {
-                                    const el = document.querySelector(s);
-                                    if (!el) continue;
-                                    try {
-                                        el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
-                                        el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
-                                        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                                    } catch (e) {}
-                                    try { el.click(); } catch (e) {}
-                                    const form = el.closest('form');
-                                    if (form && form.requestSubmit) {
-                                        try { form.requestSubmit(el); } catch (e) {
-                                            try { form.requestSubmit(); } catch (e2) {}
-                                        }
-                                    }
-                                    return true;
-                                }
+                for (const s of sel) { const el = document.querySelector(s); if (el) { el.click(); return true; } }
                 // 试试包含文字的按钮
                 const texts = ['发布到吧','发表','发布','发贴','发帖'];
-                                for (const t of texts) {
-                                    const node = Array.from(document.querySelectorAll('button,a')).find(n => n.innerText && n.innerText.indexOf(t) !== -1);
-                                    if (!node) continue;
-                                    try {
-                                        node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
-                                        node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
-                                        node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                                    } catch (e) {}
-                                    try { node.click(); } catch (e) {}
-                                    const form = node.closest('form');
-                                    if (form && form.requestSubmit) {
-                                        try { form.requestSubmit(node); } catch (e) {
-                                            try { form.requestSubmit(); } catch (e2) {}
-                                        }
-                                    }
-                                    return true;
-                                }
+                for (const t of texts) { const node = Array.from(document.querySelectorAll('button,a')).find(n => n.innerText && n.innerText.indexOf(t) !== -1); if (node) { node.click(); return true; } }
                 return false;
               }"""
         )
@@ -429,102 +237,7 @@ def _click_submit(page: Page) -> None:
     except Exception as e:
         last_err = e
 
-    png_path, html_path = _save_debug_snapshot(page, f"tieba_post_debug_{int(time.time())}")
-    extra = []
-    if png_path:
-        extra.append(f"png={png_path}")
-    if html_path:
-        extra.append(f"html={html_path}")
-    extra_text = f" 调试快照：{', '.join(extra)}" if extra else ""
-    raise TiebaPostError(
-        f"未找到提交按钮（可能需要完善选择器或页面未进入发帖态）。最后错误：{last_err}.{extra_text}"
-    )
-
-
-def _wait_for_post_success(page: Page, title: str, body: str, timeout_sec: int = 20) -> bool:
-    title_text = (title or "").strip()
-    body_text = (body or "").strip()
-    body_head = body_text[:80]
-    deadline = time.time() + max(5, int(timeout_sec))
-    start_url = (page.url or "").strip()
-    success_markers = [
-        "发表成功",
-        "发布成功",
-        "发帖成功",
-        "提交成功",
-        "帖子已发布",
-        "回复成功",
-    ]
-
-    title_candidates = [
-        "#tb-editor-title .ql-editor",
-        "input[name='title']",
-        "input[placeholder*='标题']",
-        "textarea[placeholder*='标题']",
-        "#title",
-    ]
-    body_candidates = [
-        "#tb-editor-content .ql-editor",
-        "textarea[name='content']",
-        "textarea[placeholder*='内容']",
-        "#ueditor_replace",
-        "#content",
-        "div[contenteditable='true']",
-    ]
-
-    while time.time() < deadline:
-        try:
-            url = (page.url or "").lower()
-            if start_url and page.url != start_url:
-                if any(x in url for x in ["/p/", "/post/", "/thread/", "success", "view"]):
-                    return True
-
-            visible_text = page.locator("body").inner_text(timeout=1200)
-            if any(marker in visible_text for marker in success_markers):
-                return True
-
-            title_still_present = False
-            for sel in title_candidates:
-                try:
-                    loc = page.locator(sel)
-                    if loc.count() == 0:
-                        continue
-                    txt = (loc.first.input_value(timeout=800) if loc.first.evaluate("el => 'value' in el") else loc.first.inner_text(timeout=800))
-                    if title_text and title_text and title_text in (txt or ""):
-                        title_still_present = True
-                        break
-                except Exception:
-                    continue
-
-            body_still_present = False
-            for sel in body_candidates:
-                try:
-                    loc = page.locator(sel)
-                    if loc.count() == 0:
-                        continue
-                    target = loc.first
-                    txt = ""
-                    try:
-                        txt = target.input_value(timeout=800)
-                    except Exception:
-                        try:
-                            txt = target.inner_text(timeout=800)
-                        except Exception:
-                            txt = ""
-                    if body_head and body_head in (txt or ""):
-                        body_still_present = True
-                        break
-                except Exception:
-                    continue
-
-            if (not title_still_present) and (not body_still_present):
-                # 编辑内容已经消失，通常表示已提交并跳转/清空。
-                return True
-        except Exception:
-            pass
-        page.wait_for_timeout(800)
-
-    return False
+    raise TiebaPostError(f"未找到提交按钮（可能需要完善选择器或页面未进入发帖态）。最后错误：{last_err}")
 
 
 def _upload_images(page: Page, image_paths: list[str]) -> None:
@@ -601,106 +314,33 @@ def _upload_images(page: Page, image_paths: list[str]) -> None:
         raise TiebaPostError(f"未能定位图片上传控件：{last_err}")
 
 
-def _try_select_channel(page: Page, tieba_name: str, channel: str | None) -> None:
-    def _normalized_bar_names() -> list[str]:
-        names: list[str] = []
-        for raw in [tieba_name, channel]:
-            name = (raw or "").strip()
-            if not name:
-                continue
-            names.append(name)
-            if name.endswith("吧") and len(name) > 1:
-                names.append(name[:-1])
-        # 去重保序
-        deduped: list[str] = []
-        for name in names:
-            if name and name not in deduped:
-                deduped.append(name)
-        return deduped
-
-    bar_names = _normalized_bar_names()
-    if not bar_names:
+def _try_select_channel(page: Page, channel: str | None) -> None:
+    if not channel:
         return
 
-    # 目标编辑器的“发布到吧”选择框：先输入，再从下拉结果里点选准确吧名。
-    input_candidates = [
-        "input[placeholder='选择吧']",
-        "input.search-box",
-        "#publisher-main-content input[placeholder*='吧']",
-        "#publisher-main-content input[type='input']",
+    name = channel.strip()
+    if not name:
+        return
+
+    # 频道入口样式会变，先尝试常见可点击节点。
+    candidates = [
+        f"button:has-text('{name}')",
+        f"a:has-text('{name}')",
+        f"div[role='button']:has-text('{name}')",
+        f"span:has-text('{name}')",
+        f"text={name}",
     ]
-    for sel in input_candidates:
+
+    for sel in candidates:
         try:
             loc = page.locator(sel)
             if loc.count() == 0:
                 continue
             target = loc.first
-            if not target.is_visible():
-                continue
-
-            for name in bar_names:
-                try:
-                    target.click(timeout=1500)
-                except Exception:
-                    pass
-
-                # 直接给 Vue 输入框注值并派发 input/change，避免仅靠键盘事件失效。
-                try:
-                    target.evaluate(
-                        """(el, value) => {
-                            if (!el) return false;
-                            const proto = Object.getPrototypeOf(el);
-                            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                            if (desc && desc.set) {
-                              desc.set.call(el, value);
-                            } else {
-                              el.value = value;
-                            }
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                            el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Enter' }));
-                            return true;
-                        }""",
-                        name,
-                    )
-                except Exception:
-                    try:
-                        target.fill(name, timeout=1500)
-                    except Exception:
-                        try:
-                            target.click(timeout=1500)
-                            page.keyboard.press("Control+a")
-                            page.keyboard.press("Backspace")
-                            page.keyboard.type(name, delay=20)
-                        except Exception:
-                            continue
-
-                page.wait_for_timeout(700)
-
-                dropdown_candidates = [
-                    f"#publisher-main-content .search-bottom:visible >> text={name}",
-                    f"#publisher-main-content .search-bottom >> text={name}",
-                    f"#publisher-main-content .forum-list >> text={name}",
-                    f"#publisher-main-content >> text={name}",
-                ]
-                if _click_first_visible_in_frames(page, dropdown_candidates, timeout_ms=1800):
-                    page.wait_for_timeout(700)
-                    return
-
-                # 某些版本直接回车即确认搜索结果。
-                try:
-                    page.keyboard.press("Enter")
-                    page.wait_for_timeout(700)
-                except Exception:
-                    pass
-
-                # 如果输入框的值已经变成目标吧名，也认为已选择成功。
-                try:
-                    current_value = (target.input_value(timeout=800) or "").strip()
-                    if any(name == current_value or name in current_value for name in bar_names):
-                        return
-                except Exception:
-                    pass
+            if target.is_visible():
+                target.click(timeout=1500)
+                page.wait_for_timeout(400)
+                return
         except Exception:
             continue
 
@@ -718,33 +358,24 @@ def post_new_thread(
     with sync_playwright() as p:
         ctx = _open_persistent_context(p, user_data_dir, preferred_channel=preferred_channel)
         page = ctx.new_page()
-        try:
-            _goto_bar_post_page(page, tieba_name)
 
-            # 如果未登录，贴吧可能跳登录页；简单检测
-            if re.search(r"passport|login", page.url, re.IGNORECASE):
-                raise TiebaPostError("看起来未登录（被跳转到登录页）。请先运行 init-tieba-session。")
+        _goto_bar_post_page(page, tieba_name)
 
-            _try_click_post_button(page)
-            _fill_post_form(page, title=title, body=body)
-            _upload_images(page, list(image_paths or []))
-
-            _click_submit(page)
-
-            if not _wait_for_post_success(page, title=title, body=body, timeout_sec=20):
-                png_path, html_path = _save_debug_snapshot(page, f"tieba_post_failed_{int(time.time())}")
-                extra = []
-                if png_path:
-                    extra.append(f"png={png_path}")
-                if html_path:
-                    extra.append(f"html={html_path}")
-                extra_text = f" 调试快照：{', '.join(extra)}" if extra else ""
-                raise TiebaPostError(f"已点击提交，但未观察到发帖成功结果。{extra_text}")
-
-            # 给贴吧一点时间完成页面跳转和落库，避免过早关闭浏览器。
-            page.wait_for_timeout(2500)
-        finally:
+        # 如果未登录，贴吧可能跳登录页；简单检测
+        if re.search(r"passport|login", page.url, re.IGNORECASE):
             ctx.close()
+            raise TiebaPostError("看起来未登录（被跳转到登录页）。请先运行 init-tieba-session。")
+
+        _try_click_post_button(page)
+        _fill_post_form(page, title=title, body=body)
+        _upload_images(page, list(image_paths or []))
+        _try_select_channel(page, channel)
+
+        _click_submit(page)
+
+        # 简单等待跳转/提示
+        page.wait_for_timeout(2000)
+        ctx.close()
 
 
 def smoke_check_session(user_data_dir: str, preferred_channel: str | None = None) -> str:

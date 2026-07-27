@@ -6,10 +6,53 @@ import threading
 import time
 from typing import Any, Callable
 import requests
+import re
 
 from playwright.sync_api import Error, Page, Playwright, sync_playwright
 
 from .tieba_poster import _open_persistent_context
+
+
+def _sanitize_ai_reply(text: str) -> str:
+    """Simple post-processing to avoid targeting wrong recipients.
+
+    Removes leading patterns like "给XXX：", "发给XXX：", or bracketed sender names at start.
+    """
+    if not text:
+        return text
+    s = text.strip()
+    # remove leading "给xxx：" or "发给xxx："
+    s = re.sub(r'^(?:给|发给)\s*[^:：,，\n\r]{1,40}[:：\s\-–—]+', '', s)
+    # remove leading bracketed names like "[xxx] 内容" or "(xxx) 内容"
+    s = re.sub(r'^[\[\(（][^\]\)）]{1,40}[\]\)）][\s:：,-–—]*', '', s)
+    # collapse multiple lines to single line
+    s = ' '.join(s.splitlines())
+    return s.strip()
+
+
+def _is_gibberish(text: str) -> bool:
+    """Heuristic check for gibberish/garbled AI output.
+
+    Returns True when the text contains too few Chinese characters relative to printable chars,
+    or when overall printable ratio is very low.
+    """
+    if not text:
+        return True
+    # count printable non-space characters
+    printable = [c for c in text if c.isprintable() and not c.isspace()]
+    total = len(printable)
+    if total == 0:
+        return True
+    # count Chinese characters in CJK Unified range
+    chinese_count = len(re.findall(r"[\u4e00-\u9fff]", text))
+    # if Chinese ratio is very low (<30%) consider gibberish for this use-case
+    if chinese_count / total < 0.30:
+        return True
+    # if too many non-alphanumeric symbols (>60%) consider gibberish
+    alnum_count = len([c for c in printable if c.isalnum()])
+    if alnum_count / total < 0.40:
+        return True
+    return False
 
 
 class LiveDanmakuError(RuntimeError):
@@ -323,12 +366,12 @@ class LiveDanmakuAutoSender:
         ai_prompt = str(getattr(self.cfg, "live_danmaku_ai_prompt", "") or "").strip()
         if self._ai_reply_fn is not None and bool(getattr(self.cfg, "live_danmaku_ai_enabled", True)) and ai_prompt:
             user_message = (
-                f"直播间：{room_title or display_name}\n"
-                f"当前直播主播：{display_name}\n"
-                f"发送对象：{display_name}\n"
-                f"直播转写：{transcript}\n\n"
-                "请根据以上内容判断此时是否适合发一条短弹幕。"
-                "只输出弹幕正文，或者在不适合发送时输出空字符串。"
+                f"直播间标题：{room_title or ''}\n"
+                f"主播名称：{display_name}\n"
+                f"直播转写内容：{transcript}\n\n"
+                "请根据以上信息生成一条适合发送给主播的短弹幕（面向主播或与直播内容相关），"
+                "不要提到其他观众的昵称或将消息定向给观众。"
+                "只输出弹幕正文，若不适合发送请仅输出空字符串。"
             )
             try:
                 reply = self._ai_reply_fn(
@@ -338,7 +381,22 @@ class LiveDanmakuAutoSender:
                     timeout_override_sec=self._ai_timeout_sec,
                     retries_override=self._ai_retries,
                 )
-                return _normalize_text(reply)
+                cleaned = _normalize_text(reply)
+                # remove leading directional phrases like "给xxx：" or "发给xxx："
+                cleaned = _sanitize_ai_reply(cleaned)
+                # log original and cleaned for diagnostics
+                try:
+                    self._log(f"AI 原始回复: {reply!r} -> 清洗后: {cleaned!r}")
+                except Exception:
+                    pass
+                # detect gibberish and refuse to send if detected
+                try:
+                    if _is_gibberish(cleaned):
+                        self._log("AI 回复判定为乱码/非中文主内容，已丢弃。")
+                        return ""
+                except Exception:
+                    pass
+                return cleaned
             except Exception as e:
                 self._log(f"AI 生成失败，改用规则判断：{e}")
 
@@ -357,6 +415,9 @@ class LiveDanmakuAutoSender:
         if len(text) <= max(self._max_chars, 12):
             return text
         return ""
+
+
+
 
     def _ensure_context(self):
         with self._context_lock:

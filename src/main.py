@@ -15,30 +15,28 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote_plus, parse_qs, unquote, urlparse
+from urllib.parse import quote_plus, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
-from .bili_fetcher import BiliFetchError, fetch_latest_dynamics, fetch_topic_dynamics, fetch_user_follower_stat
+from .bili_fetcher import BiliFetchError, fetch_latest_dynamics, fetch_user_follower_stat
 from .config import get_target_uids, load_config
 from .danmakus_fetcher import (
     DanmakusFetchError,
     fetch_danmakus_channels,
     fetch_danmakus_latest_live_metrics,
 )
-from .live_audio import LiveAudioMonitor, build_live_audio_context, is_live_audio_query
-from .live_danmaku_sender import LiveDanmakuAutoSender
 from .live_fetcher import BiliLiveFetchError, fetch_live_statuses
 from .models import BiliDynamic
-from .tieba_poster import build_bilibili_cookie_from_profile, init_playwright_profile
 from .storage import StateStore
 from .utils import fmt_date, fmt_time
 
 
 _AI_HTTP_SESSION: requests.Session | None = None
 _AI_HTTP_SESSION_LOCK = threading.Lock()
+_STARTUP_DYNAMIC_BASELINE_MARKER = "__startup_dynamic_baseline__"
 
 
 def _get_ai_http_session() -> requests.Session:
@@ -53,96 +51,31 @@ def _get_ai_http_session() -> requests.Session:
     return _AI_HTTP_SESSION
 
 
-def _is_anthropic_messages_url(url: str | None) -> bool:
-    raw = (url or "").strip()
+def _needs_startup_dynamic_baseline(store: StateStore) -> bool:
+    return not store.has_posted(_STARTUP_DYNAMIC_BASELINE_MARKER)
+
+
+def _apply_startup_dynamic_baseline(store: StateStore, dynamics: list[BiliDynamic]) -> None:
+    now_ts = int(time.time())
+    for d in dynamics:
+        store.mark_posted(d.dynamic_id, now_ts)
+    store.mark_posted(_STARTUP_DYNAMIC_BASELINE_MARKER, now_ts)
+
+
+def _normalize_ai_api_url(api_url: str) -> str:
+    raw = str(api_url or "").strip()
     if not raw:
-        return False
-    try:
-        parsed = urlparse(raw)
-        p = parsed.path.rstrip("/")
-        # consider both explicit /messages endpoints and base /v1 (we may append /messages later)
-        return p.endswith("/messages") or p.endswith("/v1/messages") or p.endswith("/v1")
-    except Exception:
-        return False
+        return raw
 
+    parsed = urlparse(raw)
+    host = (parsed.netloc or "").lower()
+    path = parsed.path or ""
 
-def _build_ai_headers(url: str, api_key: str | None) -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
-    key = (api_key or "").strip()
-    if not key:
-        return headers
-    if _is_anthropic_messages_url(url):
-        headers["x-api-key"] = key
-        headers["anthropic-version"] = "2023-06-01"
-    else:
-        headers["Authorization"] = f"Bearer {key}"
-    return headers
+    # 兼容把 DeepSeek 根域名写成接口地址的旧配置。
+    if host.endswith("deepseek.com") and path in {"", "/"}:
+        return raw.rstrip("/") + "/chat/completions"
 
-
-def _extract_ai_text(url: str, obj: object) -> str:
-    if not isinstance(obj, dict):
-        return ""
-
-    if _is_anthropic_messages_url(url):
-        # primary: content array with items like {type:'text','text':...}
-        content = obj.get("content") or obj.get("data") or []
-        if isinstance(content, list) and content:
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, dict):
-                    # prefer 'text', then 'value' or 'content'
-                    text = item.get("text") or item.get("value") or item.get("content")
-                    if text is None:
-                        continue
-                    try:
-                        s = str(text).strip()
-                    except Exception:
-                        s = ""
-                    if s:
-                        parts.append(s)
-            out = "".join(parts).strip()
-            if out:
-                return out
-        # fallback: some endpoints return direct 'text' or 'reply' fields
-        for key in ("text", "reply", "message"):
-            if key in obj and obj.get(key):
-                try:
-                    return str(obj.get(key)).strip()
-                except Exception:
-                    continue
-        return ""
-
-    text = (((obj.get("choices") or [{}])[0].get("message") or {}).get("content"))
-    return (str(text).strip() if text is not None else "")
-
-
-def _build_ai_payload(
-    cfg,
-    url: str,
-    user_message: str,
-    recent_messages: list[dict[str, str]] | None = None,
-    system_prompt_override: str | None = None,
-) -> dict:
-    is_anthropic = _is_anthropic_messages_url(url)
-    messages: list[dict[str, str]] = []
-    system_prompt = str(system_prompt_override if system_prompt_override is not None else getattr(cfg, "ai_system_prompt", "") or "").strip()
-    if not is_anthropic:
-        messages.append({"role": "system", "content": system_prompt})
-    for item in list(recent_messages or []):
-        role = str(item.get("role") or "").strip().lower()
-        content = str(item.get("content") or "").strip()
-        if role in {"user", "assistant"} and content:
-            messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": user_message})
-    payload = {
-        "model": cfg.ai_model,
-        "messages": messages,
-        "temperature": cfg.ai_temperature,
-        "max_tokens": cfg.ai_max_tokens,
-    }
-    if is_anthropic and system_prompt:
-        payload["system"] = system_prompt
-    return payload
+    return raw
 
 
 def _render_title(template: str, author: Optional[str], date: str, dynamic_id: str) -> str:
@@ -169,76 +102,128 @@ def _render_body(
     )
 
 
-def _parse_topic_url(url: str) -> tuple[int | None, str | None]:
-    raw = (url or "").strip()
-    if not raw:
-        return (None, None)
-
-    parsed = urlparse(raw)
-    qs = parse_qs(parsed.query or "")
-    topic_id = None
-    topic_name = None
-
-    if qs.get("topic_id"):
-        try:
-            topic_id = int(qs.get("topic_id")[0])
-        except Exception:
-            topic_id = None
-
-    if qs.get("topic_name"):
-        try:
-            topic_name = unquote(str(qs.get("topic_name")[0] or "")).strip() or None
-        except Exception:
-            topic_name = None
-
-    if topic_id is None:
-        m = re.search(r"topic_id=(\d+)", raw)
-        if m:
-            try:
-                topic_id = int(m.group(1))
-            except Exception:
-                topic_id = None
-
-    return (topic_id, topic_name)
-
-
-def _build_topic_alert_body(cfg, d: BiliDynamic, topic_name_hint: str | None) -> str:
-    topic_name = d.topic_name or topic_name_hint or f"topic_id={d.topic_id or 'unknown'}"
-    author = d.author or "未知"
-    author_uid = d.author_uid if d.author_uid is not None else "unknown"
-    author_level = d.author_level if d.author_level is not None else "?"
-    time_only = time.strftime("%H:%M:%S", time.localtime(int(d.timestamp or 0)))
-    time_str = fmt_time(int(d.timestamp or 0))
-    text = (d.text or "").strip() or "（该动态未解析到文本，详见链接）"
-    template = str(getattr(cfg, "topic_watch_alert_template", "")).strip()
-    if not template:
-        template = (
-            "【话题巡查报警】\n"
-            "话题：{topic_name}\n"
-            "用户：{author} (uid={author_uid}, Lv{author_level})\n"
-            "时间点：{time_only}\n"
-            "{url}\n"
-            "{text}"
-        )
-    return template.format(
-        topic_name=topic_name,
-        author=author,
-        author_uid=author_uid,
-        author_level=author_level,
-        time_only=time_only,
-        time=time_str,
-        url=d.url,
-        text=text,
-        dynamic_id=d.dynamic_id,
-    )
-
-
-def _send_web_payload(
+def _send_payload(
     cfg,
     title: str,
     body: str,
     image_paths: list[str] | None = None,
+    image_urls: list[str] | None = None,
+    dynamic_id: str | None = None,
+    force_post: bool = False,
 ) -> None:
+    platform = (str(getattr(cfg, "delivery_platform", "tieba") or "tieba").strip().lower())
+    if platform in {"qq", "onebot", "qq_onebot", "napcat", "gocq", "go-cqhttp"}:
+        from .qq_onebot_sender import send_qq_message
+
+        msg = body
+        # 动态分享卡片截图
+        if dynamic_id and bool(getattr(cfg, "enable_dynamic_card_image", True)):
+            try:
+                from .dynamic_card import capture_dynamic_card
+                card_path = capture_dynamic_card(dynamic_id, cookie=getattr(cfg, "bilibili_cookie", None))
+                if card_path:
+                    msg = f"{body}\n[CQ:image,file=file:///{card_path}]"
+            except Exception as e:
+                print(f"[card] 截图失败: {e}")
+        # 拼接图片 CQ 码
+        urls = [u for u in (image_urls or []) if u and str(u).strip()]
+        if urls:
+            cq_images = "".join(f"[CQ:image,file={u}]" for u in urls)
+            msg = f"{msg}\n{cq_images}"
+
+        send_qq_message(
+            onebot_url=cfg.qq_onebot_url,
+            message=msg,
+            group_id=cfg.qq_group_id,
+            user_id=cfg.qq_user_id,
+            access_token=cfg.qq_onebot_access_token,
+            timeout_sec=cfg.qq_http_timeout_sec,
+        )
+        return
+
+    mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
+    # 支持三种模式：
+    # - "tieba_chat" -> 仅通过模拟器(Appium)发送聊天消息
+    # - 其它（默认） -> 仅通过网页端发帖
+    # - "both" 或 "sync" -> 同步到网页发帖与模拟器聊天，两端并行执行，单端失败不会阻塞另一端
+    if (not force_post) and mode == "tieba_chat":
+        from .tieba_chat_sender import send_chat_message
+
+        send_chat_message(
+            appium_server_url=cfg.appium_server_url,
+            device_name=cfg.android_device_name,
+            platform_version=cfg.android_platform_version,
+            udid=cfg.android_udid,
+            adb_path=cfg.android_adb_path,
+            send_tap_x=cfg.android_send_tap_x,
+            send_tap_y=cfg.android_send_tap_y,
+            send_tap_rx=cfg.android_send_tap_rx,
+            send_tap_ry=cfg.android_send_tap_ry,
+            app_package=cfg.tieba_app_package,
+            app_activity=cfg.tieba_app_activity,
+            tieba_name=cfg.tieba_name,
+            channel_name=cfg.tieba_channel,
+            message=body,
+        )
+        return
+
+    if mode in ("both", "sync"):
+        # 并行调用两端，使用线程收集异常但不相互干扰
+        errors: list[tuple[str, Exception]] = []
+
+        def _web_post():
+            try:
+                from .tieba_poster import post_new_thread
+
+                post_new_thread(
+                    user_data_dir=cfg.playwright_user_data_dir,
+                    tieba_name=cfg.tieba_name,
+                    title=title,
+                    body=body,
+                    image_paths=list(image_paths or []),
+                    channel=cfg.tieba_channel,
+                    preferred_channel=cfg.playwright_channel,
+                )
+            except Exception as e:
+                errors.append(("web", e))
+
+        def _chat_send():
+            try:
+                from .tieba_chat_sender import send_chat_message
+
+                send_chat_message(
+                    appium_server_url=cfg.appium_server_url,
+                    device_name=cfg.android_device_name,
+                    platform_version=cfg.android_platform_version,
+                    udid=cfg.android_udid,
+                    adb_path=cfg.android_adb_path,
+                    send_tap_x=cfg.android_send_tap_x,
+                    send_tap_y=cfg.android_send_tap_y,
+                    send_tap_rx=cfg.android_send_tap_rx,
+                    send_tap_ry=cfg.android_send_tap_ry,
+                    app_package=cfg.tieba_app_package,
+                    app_activity=cfg.tieba_app_activity,
+                    tieba_name=cfg.tieba_name,
+                    channel_name=cfg.tieba_channel,
+                    message=body,
+                )
+            except Exception as e:
+                errors.append(("chat", e))
+
+        th_web = threading.Thread(target=_web_post, daemon=True)
+        th_chat = threading.Thread(target=_chat_send, daemon=True)
+        th_web.start()
+        th_chat.start()
+        th_web.join(timeout=60)
+        th_chat.join(timeout=60)
+
+        if errors:
+            # 报告但不抛出合并异常，保留部分成功的状态。
+            msgs = ", ".join(f"{k}: {v}" for k, v in errors)
+            raise RuntimeError(f"同步发帖出现错误：{msgs}")
+        return
+
+    # 默认：网页发帖
     from .tieba_poster import post_new_thread
 
     post_new_thread(
@@ -250,155 +235,6 @@ def _send_web_payload(
         channel=cfg.tieba_channel,
         preferred_channel=cfg.playwright_channel,
     )
-
-
-def _send_chat_payload(cfg, body: str) -> None:
-    from .tieba_chat_sender import send_chat_message
-    # Split long body into multiple chat messages only when necessary.
-    # Tieba chat input box is limited to about 200 chars, so keep each chunk safely below that.
-    max_chunk = min(180, max(100, int(getattr(cfg, "tieba_chat_max_chunk_chars", 180) or 180)))
-
-    body_text = (body or "")
-    # If total body is short enough, send as a single chat message.
-    if len(body_text) <= max_chunk:
-        send_chat_message(
-            appium_server_url=cfg.appium_server_url,
-            device_name=cfg.android_device_name,
-            platform_version=cfg.android_platform_version,
-            udid=cfg.android_udid,
-            adb_path=cfg.android_adb_path,
-            send_tap_x=cfg.android_send_tap_x,
-            send_tap_y=cfg.android_send_tap_y,
-            send_tap_rx=cfg.android_send_tap_rx,
-            send_tap_ry=cfg.android_send_tap_ry,
-            app_package=cfg.tieba_app_package,
-            app_activity=cfg.tieba_app_activity,
-            tieba_name=cfg.tieba_name,
-            channel_name=cfg.tieba_channel,
-            message=body_text,
-        )
-        return
-
-    # Prefer splitting on paragraph/newline boundaries when possible for long texts.
-    parts: list[str] = []
-    for para in body_text.splitlines():
-        if not para:
-            parts.append("")
-            continue
-        p = para
-        while p:
-            parts.append(p[:max_chunk])
-            p = p[max_chunk:]
-
-    if not parts:
-        parts = [body_text]
-
-    for i, part in enumerate(parts):
-        send_chat_message(
-            appium_server_url=cfg.appium_server_url,
-            device_name=cfg.android_device_name,
-            platform_version=cfg.android_platform_version,
-            udid=cfg.android_udid,
-            adb_path=cfg.android_adb_path,
-            send_tap_x=cfg.android_send_tap_x,
-            send_tap_y=cfg.android_send_tap_y,
-            send_tap_rx=cfg.android_send_tap_rx,
-            send_tap_ry=cfg.android_send_tap_ry,
-            app_package=cfg.tieba_app_package,
-            app_activity=cfg.tieba_app_activity,
-            tieba_name=cfg.tieba_name,
-            channel_name=cfg.tieba_channel,
-            message=part,
-        )
-        # small delay between parts to allow UI to process
-        if i < len(parts) - 1:
-            time.sleep(0.6)
-
-
-def _send_delivery_targets(
-    cfg,
-    title: str,
-    body: str,
-    image_paths: list[str] | None = None,
-    targets: set[str] | None = None,
-) -> dict[str, Exception]:
-    mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
-    if targets is None:
-        if mode == "tieba_chat":
-            targets = {"chat"}
-        elif mode in {"both", "sync"}:
-            targets = {"web", "chat"}
-        else:
-            targets = {"web"}
-
-    errors: dict[str, Exception] = {}
-    if "web" in targets:
-        try:
-            _send_web_payload(cfg, title=title, body=body, image_paths=image_paths)
-        except Exception as e:
-            errors["web"] = e
-    if "chat" in targets:
-        try:
-            _send_chat_payload(cfg, body=body)
-        except Exception as e:
-            errors["chat"] = e
-    return errors
-
-
-def _send_with_delivery_tracking(
-    store: StateStore,
-    item_type: str,
-    item_key: str,
-    cfg,
-    title: str,
-    body: str,
-    image_paths: list[str] | None = None,
-    desired_targets: set[str] | None = None,
-) -> tuple[set[str], dict[str, Exception]]:
-    mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
-    if desired_targets is None:
-        if mode == "tieba_chat":
-            desired_targets = {"chat"}
-        elif mode in {"both", "sync"}:
-            desired_targets = {"web", "chat"}
-        else:
-            desired_targets = {"web"}
-
-    pending_targets = {
-        side for side in desired_targets if not store.has_delivery_side(item_type, item_key, side)
-    }
-    if not pending_targets:
-        return set(), {}
-
-    errors = _send_delivery_targets(
-        cfg,
-        title=title,
-        body=body,
-        image_paths=image_paths,
-        targets=pending_targets,
-    )
-    sent_targets = pending_targets - set(errors.keys())
-    now_ts = int(time.time())
-    for side in sent_targets:
-        store.mark_delivery_side(item_type, item_key, side, now_ts)
-    return sent_targets, errors
-
-
-def _send_payload(
-    cfg,
-    title: str,
-    body: str,
-    image_paths: list[str] | None = None,
-    force_post: bool = False,
-) -> None:
-    mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
-    targets = {"web"} if force_post or mode != "tieba_chat" else {"chat"}
-    if mode in {"both", "sync"} and (not force_post):
-        targets = {"web", "chat"}
-    errors = _send_delivery_targets(cfg, title=title, body=body, image_paths=image_paths, targets=targets)
-    if errors:
-        msgs = ", ".join(f"{k}: {v}" for k, v in errors.items())
-        raise RuntimeError(f"同步发帖出现错误：{msgs}")
 
 
 def _download_dynamic_images(image_urls: list[str], max_images: int = 9) -> tuple[list[str], str | None]:
@@ -494,15 +330,7 @@ def _try_post_daily_schedule_on_startup(cfg, store: StateStore) -> None:
         return
 
     today = datetime.now().strftime("%Y-%m-%d")
-    mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
-    if mode == "tieba_chat":
-        desired_targets = {"chat"}
-    elif mode in {"both", "sync"}:
-        desired_targets = {"web", "chat"}
-    else:
-        desired_targets = {"web"}
-
-    if store.has_delivery_complete("daily_schedule", today, desired_targets):
+    if store.has_daily_schedule_posted(today):
         print(f"[schedule] 今日已发日程帖：{today}")
         return
 
@@ -555,27 +383,12 @@ def _try_post_daily_schedule_on_startup(cfg, store: StateStore) -> None:
             + "\n\n以上为今日可见安排，欢迎补充和纠正。"
         )
 
-    sent_targets, errors = _send_with_delivery_tracking(
-        store,
-        "daily_schedule",
-        today,
-        cfg,
-        title=title,
-        body=body,
-        desired_targets=desired_targets,
-    )
-    if sent_targets:
-        if not errors:
-            store.mark_daily_schedule_posted(today, int(time.time()))
-            print(f"[schedule] 已发布今日日程帖：{today}")
-        else:
-            if store.has_delivery_complete("daily_schedule", today, desired_targets):
-                store.mark_daily_schedule_posted(today, int(time.time()))
-                print(f"[schedule] 今日日程帖两端均已完成：{today}")
-            else:
-                print(f"[schedule] 今日日程帖部分发送成功，仍有未完成侧：{', '.join(sorted(errors))}")
-    elif errors:
-        print(f"[schedule] 日程帖发送失败：{', '.join(f'{k}: {v}' for k, v in errors.items())}")
+    try:
+        _send_payload(cfg, title=title, body=body, force_post=True)
+        store.mark_daily_schedule_posted(today, int(time.time()))
+        print(f"[schedule] 已发布今日日程帖：{today}")
+    except Exception as e:
+        print(f"[schedule] 日程帖发送失败：{e}")
 
 
 def _ask_ai_reply(
@@ -585,145 +398,72 @@ def _ask_ai_reply(
     timeout_override_sec: int | None = None,
     retries_override: int | None = None,
 ) -> str:
-    # allow either a global API key or per-URL keys mapped in cfg.ai_api_url_key_map
-    url_key_map: dict = getattr(cfg, "ai_api_url_key_map", {}) or {}
-    has_any_key = bool((cfg.ai_api_key and str(cfg.ai_api_key).strip()) or any(str(v).strip() for v in url_key_map.values()))
-    if not has_any_key:
-        raise RuntimeError("未配置 ai_api_key 或 ai_api_url_key_map，无法调用 AI 接口。")
+    if not (cfg.ai_api_key and cfg.ai_api_key.strip()):
+        raise RuntimeError("未配置 ai_api_key，无法调用 AI 接口。")
 
+    messages: list[dict[str, str]] = [{"role": "system", "content": cfg.ai_system_prompt}]
+    for item in list(recent_messages or []):
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if role in {"user", "assistant"} and content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": user_message})
+
+    payload = {
+        "model": cfg.ai_model,
+        "messages": messages,
+        "temperature": cfg.ai_temperature,
+    }
+    if (getattr(cfg, "ai_max_tokens", None) or 0) > 0:
+        payload["max_tokens"] = cfg.ai_max_tokens
+    headers = {
+        "Authorization": f"Bearer {cfg.ai_api_key}",
+        "Content-Type": "application/json",
+    }
     max_retries = max(1, int(retries_override if retries_override is not None else (getattr(cfg, "ai_http_retries", 5) or 5)))
     read_timeout = max(8, int(timeout_override_sec if timeout_override_sec is not None else (getattr(cfg, "ai_http_timeout_sec", 25) or 25)))
+    api_url = _normalize_ai_api_url(cfg.ai_api_url)
 
     last_err: Exception | None = None
     session = _get_ai_http_session()
-
-    # build URL list: prefer cfg.ai_api_urls if present, otherwise fallback to single url
-    url_list: list[str] = []
-    if getattr(cfg, "ai_api_urls", None):
-        url_list = [u for u in cfg.ai_api_urls if u]
-    if not url_list and getattr(cfg, "ai_api_url", None):
-        url_list = [cfg.ai_api_url]
-
-    # expand each base url into prioritized endpoint candidates (try /messages first)
-    expanded: list[str] = []
-    for u in url_list:
-        if not u:
-            continue
-        base = u.rstrip("/")
-        # prefer explicit messages endpoint
-        msgs = base + "/messages"
-        chat = base + "/chat/completions"
-        completions = base + "/completions"
-        # order: explicit if already messages, else messages -> chat/completions -> base
-        if base.endswith("/messages"):
-            expanded.append(base)
-        else:
-            expanded.append(msgs)
-            expanded.append(chat)
-            expanded.append(completions)
-            expanded.append(base)
-    # dedupe while preserving order
-    seen = set()
-    url_list = [x for x in expanded if not (x in seen or seen.add(x))]
-
-    # Quick parallel race: try one request to each URL concurrently and take first success.
-    if len(url_list) > 1:
-        import queue
-
-        q: "queue.Queue[tuple[Optional[str], Optional[dict], Optional[str]]]" = queue.Queue()
-
-        def _try_once(target_url: str) -> None:
-            # determine Authorization for this URL (per-URL mapping preferred)
-            auth_key = (url_key_map.get(target_url) or cfg.ai_api_key) if url_key_map or getattr(cfg, "ai_api_key", None) else None
-            payload = _build_ai_payload(cfg, target_url, user_message, recent_messages=recent_messages)
-            headers = _build_ai_headers(target_url, auth_key)
-            try:
-                r = session.post(target_url, headers=headers, json=payload, timeout=(5, read_timeout))
-            except RequestException as e:
-                q.put((None, None, f"{target_url} network error: {e}"))
-                return
-            if r.status_code != 200:
-                q.put((None, None, f"{target_url} HTTP {r.status_code}: {r.text[:200]}"))
-                return
-            try:
-                obj = r.json()
-            except Exception as e:
-                q.put((None, None, f"{target_url} json parse error: {e}"))
-                return
-            out = _extract_ai_text(target_url, obj)
-            if out:
-                q.put((out, {"url": target_url, "status_code": r.status_code}, None))
-            else:
-                q.put((None, None, f"{target_url} empty reply"))
-
-        threads: list[threading.Thread] = []
-        for u in url_list:
-            # start threads as non-daemon so they complete their requests
-            # even if we return early on the first successful reply
-            t = threading.Thread(target=_try_once, args=(u,))
-            threads.append(t)
-            t.start()
-
-        # wait up to read_timeout+2 for first successful response
-        start_ts = time.time()
-        wait_deadline = start_ts + read_timeout + 2
-        errors: list[str] = []
-        while time.time() < wait_deadline:
-            remaining = wait_deadline - time.time()
-            try:
-                reply, info, err = q.get(timeout=max(0.1, min(remaining, 1.0)))
-            except Exception:
-                continue
-            if reply:
-                return reply
-            if err:
-                errors.append(err)
-
-    # Fallback: sequential retries across url_list (preserves previous retry behavior)
-    if not url_list:
-        raise RuntimeError("未配置 ai_api_url 或 ai_api_urls，无法调用 AI 接口。")
-
+    resp = None
     for attempt in range(max_retries):
-        for url in url_list:
-            # per-URL Authorization (map -> global fallback)
-            auth_key = (url_key_map.get(url) or cfg.ai_api_key) if url_key_map or getattr(cfg, "ai_api_key", None) else None
-            payload = _build_ai_payload(cfg, url, user_message, recent_messages=recent_messages)
-            headers = _build_ai_headers(url, auth_key)
-            try:
-                resp = session.post(url, headers=headers, json=payload, timeout=(5, read_timeout))
-            except RequestException as e:
-                last_err = e
-                if attempt < max_retries - 1:
-                    time.sleep(1.0 + attempt * 0.4)
-                    continue
-                break
-
-            if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries - 1:
-                last_err = RuntimeError(f"{url} HTTP {resp.status_code}")
+        try:
+            resp = session.post(
+                api_url,
+                headers=headers,
+                json=payload,
+                timeout=(5, read_timeout),
+            )
+        except RequestException as e:
+            last_err = e
+            if attempt < max_retries - 1:
                 time.sleep(1.0 + attempt * 0.4)
                 continue
+            break
 
-            if resp.status_code != 200:
-                last_err = RuntimeError(f"{url} HTTP {resp.status_code}: {resp.text[:200]}")
-                continue
+        if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries - 1:
+            time.sleep(1.0 + attempt * 0.4)
+            continue
+        break
+    else:
+        pass
 
-            try:
-                obj = resp.json()
-            except Exception as e:
-                last_err = RuntimeError(f"{url} json parse error: {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(1.0 + attempt * 0.4)
-                    continue
-                else:
-                    break
+    if resp is None:
+        raise RuntimeError(f"AI API 网络失败：{last_err}")
 
-            out = _extract_ai_text(url, obj)
-            if not out:
-                last_err = RuntimeError(f"{url} AI 返回为空")
-                continue
-            return out
-
-    raise RuntimeError(f"AI 请求失败：{last_err}")
+    if resp.status_code != 200:
+        raise RuntimeError(f"AI API HTTP {resp.status_code}: {resp.text[:200]}")
+    obj = resp.json()
+    text = (
+        (((obj.get("choices") or [{}])[0].get("message") or {}).get("content"))
+        if isinstance(obj, dict)
+        else None
+    )
+    out = (text or "").strip()
+    if not out:
+        raise RuntimeError("AI 返回为空")
+    return out
 
 
 def _extract_first_json_object(text: str) -> dict | None:
@@ -755,25 +495,32 @@ def _decide_need_web_search(cfg, prompt: str) -> tuple[bool, str, str]:
     if not (cfg.ai_api_key and cfg.ai_api_key.strip()):
         return (False, "", "no-api-key")
 
-    decide_system_prompt = (
-        "你是联网决策器。请判断用户问题是否必须联网搜索。"
-        "仅输出 JSON：{\"need_web\":true/false,\"query\":\"...\",\"reason\":\"...\"}。"
-        "规则：涉及最新时效/事实核查/外部新闻资料时 need_web=true；"
-        "闲聊、主观建议、本地上下文可答时 need_web=false。"
-    )
-    decide_payload = _build_ai_payload(
-        cfg,
-        _decide_url if (_decide_url := ((getattr(cfg, "ai_api_urls", None) or [])[:1] or [getattr(cfg, "ai_api_url", None)])[0]) else "",
-        q,
-        system_prompt_override=decide_system_prompt,
-    )
+    decide_payload = {
+        "model": cfg.ai_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是联网决策器。请判断用户问题是否必须联网搜索。"
+                    "仅输出 JSON：{\"need_web\":true/false,\"query\":\"...\",\"reason\":\"...\"}。"
+                    "规则：涉及最新时效/事实核查/外部新闻资料时 need_web=true；"
+                    "闲聊、主观建议、本地上下文可答时 need_web=false。"
+                ),
+            },
+            {"role": "user", "content": q},
+        ],
+        "temperature": 0.0,
+        "max_tokens": 120,
+    }
+    headers = {
+        "Authorization": f"Bearer {cfg.ai_api_key}",
+        "Content-Type": "application/json",
+    }
     timeout_sec = max(6, int(getattr(cfg, "ai_web_decide_timeout_sec", 10) or 10))
+    api_url = _normalize_ai_api_url(cfg.ai_api_url)
     try:
-        _decide_url = (getattr(cfg, "ai_api_urls", None) or [])[:1]
-        _decide_url = _decide_url[0] if _decide_url else getattr(cfg, "ai_api_url", None)
-        headers = _build_ai_headers(_decide_url, cfg.ai_api_key)
         resp = requests.post(
-            _decide_url,
+            api_url,
             headers=headers,
             json=decide_payload,
             timeout=(6, timeout_sec),
@@ -781,7 +528,11 @@ def _decide_need_web_search(cfg, prompt: str) -> tuple[bool, str, str]:
         if resp.status_code != 200:
             return (False, "", f"decide-http-{resp.status_code}")
         obj = resp.json()
-        text = _extract_ai_text(_decide_url, obj)
+        text = (
+            (((obj.get("choices") or [{}])[0].get("message") or {}).get("content"))
+            if isinstance(obj, dict)
+            else ""
+        )
         parsed = _extract_first_json_object(str(text or ""))
         if not parsed:
             return (False, "", "decide-parse-empty")
@@ -1259,22 +1010,7 @@ def _to_hour_bucket(ts: int | float) -> int:
 
 
 def _stylize_digits_non_numeric(text: str) -> str:
-    # Presentation-only transform: replace digits with easy homophone characters.
-    trans = str.maketrans(
-        {
-            "0": "琳",
-            "1": "衣",
-            "2": "耳",
-            "3": "伞",
-            "4": "寺",
-            "5": "舞",
-            "6": "流",
-            "7": "妻",
-            "8": "吧",
-            "9": "酒",
-        }
-    )
-    return str(text or "").translate(trans)
+    return str(text or "")
 
 
 def _build_ai_time_context() -> str:
@@ -1459,72 +1195,6 @@ def _is_ignored_sender(sender: str, ignore_list: list[str]) -> bool:
         if token and token in target:
             return True
     return False
-
-
-def _is_favorability_query(prompt: str, cfg) -> bool:
-    keyword = str(getattr(cfg, "ai_favorability_query_keyword", "查询小艾好感度") or "").strip()
-    if not keyword:
-        return False
-    return keyword in (prompt or "")
-
-
-def _compute_favorability_delta(prompt: str, cfg) -> int:
-    text = (prompt or "").strip()
-    if not text:
-        return 0
-    base_delta = int(getattr(cfg, "ai_favorability_base_delta", 1) or 1)
-    pos_delta = int(getattr(cfg, "ai_favorability_positive_delta", 2) or 2)
-    neg_delta = int(getattr(cfg, "ai_favorability_negative_delta", 2) or 2)
-    min_delta = int(getattr(cfg, "ai_favorability_min_delta", -5) or -5)
-    max_delta = int(getattr(cfg, "ai_favorability_max_delta", 5) or 5)
-    positive_keywords = [
-        str(k).strip()
-        for k in (getattr(cfg, "ai_favorability_positive_keywords", None) or [])
-        if str(k).strip()
-    ]
-    negative_keywords = [
-        str(k).strip()
-        for k in (getattr(cfg, "ai_favorability_negative_keywords", None) or [])
-        if str(k).strip()
-    ]
-    pos_hits = 0
-    neg_hits = 0
-    for k in dict.fromkeys(positive_keywords):
-        if k in text:
-            pos_hits += 1
-    for k in dict.fromkeys(negative_keywords):
-        if k in text:
-            neg_hits += 1
-    delta = base_delta + (pos_hits * pos_delta) - (neg_hits * neg_delta)
-    if delta < min_delta:
-        return min_delta
-    if delta > max_delta:
-        return max_delta
-    return delta
-
-
-def _favorability_level(score: int) -> tuple[str, str]:
-    if score >= 15:
-        return ("很高", "语气更亲切、热情，适当使用鼓励和表扬")
-    if score >= 5:
-        return ("较高", "语气友好、积极，愿意多解释")
-    if score <= -15:
-        return ("很低", "语气疏离、简短，避免主动延展")
-    if score <= -5:
-        return ("偏低", "语气冷淡、克制，回复简短")
-    return ("一般", "语气中性、礼貌")
-
-
-def _build_favorability_context(score: int, interactions: int, level: str, tone_hint: str) -> str:
-    return (
-        f"好感度: {score} (等级: {level}, 互动次数: {interactions})\n"
-        f"回复语气指引: {tone_hint}\n"
-    )
-
-
-def _build_favorability_query_reply(sender_label: str, score: int, interactions: int, level: str) -> str:
-    name = (sender_label or "你").strip() or "你"
-    return f"{name}，小艾对你的好感度是 {score}（{level}），互动次数 {interactions}。"
 
 
 def _extract_schedule_lines_from_html(raw_html: str) -> list[str]:
@@ -1951,6 +1621,30 @@ def _send_chat_message_via_smoke_channel(
     single_shot: bool = False,
 ) -> None:
     """统一聊天发送通道：与 GUI chat-smoke 使用同一参数与重试策略。"""
+    platform = (str(getattr(cfg, "delivery_platform", "tieba") or "tieba").strip().lower())
+
+    if platform in {"qq", "onebot", "qq_onebot", "napcat", "gocq", "go-cqhttp"}:
+        from .qq_onebot_sender import send_qq_message
+
+        last_err: Exception | None = None
+        for attempt in range(max(1, int(max_attempts))):
+            try:
+                send_qq_message(
+                    onebot_url=cfg.qq_onebot_url,
+                    message=message,
+                    group_id=cfg.qq_group_id,
+                    user_id=cfg.qq_user_id,
+                    access_token=cfg.qq_onebot_access_token,
+                    timeout_sec=cfg.qq_http_timeout_sec,
+                )
+                return
+            except Exception as e:
+                last_err = e
+                if attempt < max_attempts - 1:
+                    time.sleep(0.6 + attempt * 0.4)
+                    continue
+        raise RuntimeError(f"QQ 发送失败：{last_err}")
+
     from .tieba_chat_sender import send_chat_message
 
     def _split_chat_chunks(text: str, max_len: int = 120, min_len: int = 20) -> list[str]:
@@ -1991,10 +1685,7 @@ def _send_chat_message_via_smoke_channel(
             chunks.append(buf)
         return chunks
 
-    max_chunk = min(220, max(80, int(getattr(cfg, "tieba_chat_max_chunk_chars", 180) or 180)))
-    min_chunk = max(20, int(max_chunk / 3))
-    chunk_interval = max(0.2, float(getattr(cfg, "tieba_chat_chunk_interval_sec", 0.8) or 0.8))
-    chunks = [message.strip()] if single_shot else _split_chat_chunks(message, max_len=max_chunk, min_len=min_chunk)
+    chunks = [message.strip()] if single_shot else _split_chat_chunks(message, max_len=120, min_len=20)
     if len(chunks) > 1:
         print(f"[tieba-chat] 长消息分段发送：{len(chunks)} 段")
 
@@ -2021,7 +1712,7 @@ def _send_chat_message_via_smoke_channel(
                 )
                 sent = True
                 if idx < len(chunks):
-                    time.sleep(chunk_interval)
+                    time.sleep(0.45)
                 break
             except Exception as e:
                 last_err = e
@@ -2037,41 +1728,99 @@ def _send_chat_message_via_smoke_channel(
         raise RuntimeError(f"聊天发送失败：{last_err}")
 
 
-def _write_bilibili_cookie_to_config(config_path: str | Path, cookie: str) -> None:
-    cfg_path = Path(config_path).expanduser()
-    escaped = cookie.replace("\\", "\\\\").replace('"', '\\"')
-    replacement = f'bilibili_cookie: "{escaped}"'
-    text = cfg_path.read_text(encoding="utf-8")
-    if re.search(r"^\s*bilibili_cookie\s*:\s*.*$", text, flags=re.MULTILINE):
-        text = re.sub(
-            r"^\s*bilibili_cookie\s*:\s*.*(?:\n[ \t]+.*)*",
-            replacement,
-            text,
-            count=1,
-            flags=re.MULTILINE,
-        )
-    else:
-        if not text.endswith("\n"):
-            text += "\n"
-        text += replacement + "\n"
-    cfg_path.write_text(text, encoding="utf-8")
+def _get_delivery_platform(cfg) -> str:
+    return str(getattr(cfg, "delivery_platform", "tieba") or "tieba").strip().lower()
 
 
-def cmd_sync_bilibili_cookie(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
-    user_data_dir = getattr(cfg, "live_danmaku_user_data_dir", None) or getattr(cfg, "playwright_user_data_dir", ".playwright_danmaku")
-    preferred_channel = getattr(cfg, "playwright_channel", None)
-    cookie = build_bilibili_cookie_from_profile(user_data_dir, preferred_channel=preferred_channel)
-    if not cookie:
-        print("[bili] 未读取到可用 Cookie，请先完成登录。")
-        return 2
-    try:
-        _write_bilibili_cookie_to_config(args.config, cookie)
-    except Exception as e:
-        print(f"[bili] 写入配置失败：{e}")
-        return 3
-    print("[bili] 已从 profile 同步 Cookie 到 config.yaml")
-    return 0
+def _is_qq_delivery(cfg) -> bool:
+    return _get_delivery_platform(cfg) in {"qq", "onebot", "qq_onebot", "napcat", "gocq", "go-cqhttp"}
+
+
+def _chat_target_label(cfg) -> str:
+    if _is_qq_delivery(cfg):
+        gid = int(getattr(cfg, "qq_group_id", 0) or 0)
+        uid = int(getattr(cfg, "qq_user_id", 0) or 0)
+        if gid > 0:
+            return f"qq-group:{gid}"
+        if uid > 0:
+            return f"qq-user:{uid}"
+        return "qq-unknown"
+    return str(getattr(cfg, "tieba_channel", None) or getattr(cfg, "tieba_name", "tieba")).strip() or "tieba"
+
+
+def _extract_prefixed_prompt(text: str, prefix: str) -> str:
+    raw = (text or "").strip()
+    p = (prefix or "").strip()
+    if not p:
+        return ""
+    if not raw.startswith(p):
+        return ""
+    rest = raw[len(p) :].lstrip()
+    while rest[:1] in {":", "：", "-", "|", "#"}:
+        rest = rest[1:].lstrip()
+    return rest.strip()
+
+
+def _find_latest_qq_trigger_message(
+    messages,
+    prefix: str,
+    extra_keywords: list[str],
+):
+    for m in reversed(list(messages or [])):
+        text = (getattr(m, "text", "") or "").strip()
+        if not text:
+            continue
+
+        prompt = _extract_prefixed_prompt(text, prefix)
+        if prompt:
+            fp_raw = f"qq:{getattr(m, 'message_id', '')}:{prompt}"
+            fp = hashlib.sha1(fp_raw.encode("utf-8", errors="ignore")).hexdigest()
+            sender = (getattr(m, "sender", "") or "").strip() or (getattr(m, "sender_user_id", "") or "").strip()
+            return fp, prompt, sender
+
+        for k in extra_keywords:
+            kk = str(k or "").strip()
+            if kk and kk in text:
+                fp_raw = f"qq:{getattr(m, 'message_id', '')}:{text}"
+                fp = hashlib.sha1(fp_raw.encode("utf-8", errors="ignore")).hexdigest()
+                sender = (getattr(m, "sender", "") or "").strip() or (getattr(m, "sender_user_id", "") or "").strip()
+                return fp, text, sender
+
+    return None
+
+
+def _find_latest_qq_repeat_message(messages, min_repeat: int = 3):
+    if min_repeat <= 1:
+        return None
+    rows = list(messages or [])
+    if len(rows) < min_repeat:
+        return None
+
+    def _norm(s: str) -> str:
+        return " ".join((s or "").split()).strip().lower()
+
+    tail = list(reversed(rows))
+    base = _norm(getattr(tail[0], "text", ""))
+    if not base:
+        return None
+
+    cnt = 0
+    last_sender = ""
+    for item in tail:
+        cur = _norm(getattr(item, "text", ""))
+        if cur != base:
+            break
+        cnt += 1
+        last_sender = (getattr(item, "sender", "") or "").strip() or (getattr(item, "sender_user_id", "") or "").strip()
+
+    if cnt < min_repeat:
+        return None
+
+    msg = (getattr(tail[0], "text", "") or "").strip()
+    msg_id = str(getattr(tail[0], "message_id", "") or "")
+    fp_raw = f"qq-echo:{msg_id}:{msg}:{cnt}"
+    fp = hashlib.sha1(fp_raw.encode("utf-8", errors="ignore")).hexdigest()
+    return fp, msg, last_sender, cnt
 
 
 def _fetch_live_contribution_score(uid: int, room_id: str | None, cookie: str | None) -> int:
@@ -2219,124 +1968,6 @@ def cmd_init_tieba_session(args: argparse.Namespace) -> int:
     return 0
 
 
-def _fill_first_visible_input(page, selectors: list[str], value: str) -> bool:
-    for sel in selectors:
-        try:
-            loc = page.locator(sel)
-            if loc.count() == 0:
-                continue
-            target = loc.first
-            if not target.is_visible():
-                continue
-            try:
-                target.click(timeout=1500)
-            except Exception:
-                pass
-            try:
-                target.fill(value, timeout=2500)
-                return True
-            except Exception:
-                try:
-                    target.type(value, delay=20)
-                    return True
-                except Exception:
-                    continue
-        except Exception:
-            continue
-    return False
-
-
-def _click_first_visible_input(page, selectors: list[str]) -> bool:
-    for sel in selectors:
-        try:
-            loc = page.locator(sel)
-            if loc.count() == 0:
-                continue
-            target = loc.first
-            if not target.is_visible():
-                continue
-            try:
-                target.click(timeout=2500)
-                return True
-            except Exception:
-                try:
-                    target.click(timeout=2500, force=True)
-                    return True
-                except Exception:
-                    continue
-        except Exception:
-            continue
-    return False
-
-
-def cmd_init_bilibili_session(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
-    from getpass import getpass
-    from playwright.sync_api import sync_playwright
-    from .tieba_poster import _open_persistent_context
-
-    user_data_dir = getattr(cfg, "live_danmaku_user_data_dir", None) or getattr(cfg, "playwright_user_data_dir", ".playwright_danmaku")
-    username = (getattr(args, "username", "") or "").strip()
-    password = getattr(args, "password", None)
-    if not username:
-        username = input("请输入 B 站账号/手机号: ").strip()
-    if not password:
-        password = getpass("请输入 B 站密码: ")
-
-    print(f"[bilibili-login] 使用 profile: {user_data_dir}")
-    with sync_playwright() as p:
-        ctx = _open_persistent_context(p, user_data_dir, preferred_channel=cfg.playwright_channel)
-        page = ctx.new_page()
-        page.goto("https://passport.bilibili.com/login", wait_until="domcontentloaded", timeout=20000)
-        page.wait_for_timeout(1500)
-
-        _click_first_visible_input(page, [
-            "text=密码登录",
-            "button:has-text('密码登录')",
-            "a:has-text('密码登录')",
-            "text=账号密码登录",
-        ])
-
-        _fill_first_visible_input(page, [
-            "input[placeholder*='手机号']",
-            "input[placeholder*='账号']",
-            "input[name='username']",
-            "input[name='account']",
-            "input[type='text']",
-        ], username)
-        _fill_first_visible_input(page, [
-            "input[placeholder*='密码']",
-            "input[name='password']",
-            "input[type='password']",
-        ], password)
-
-        _click_first_visible_input(page, [
-            "button:has-text('登录')",
-            "button[type='submit']",
-            "text=登录",
-        ])
-
-        page.wait_for_timeout(4000)
-        try:
-            page.wait_for_load_state("networkidle", timeout=8000)
-        except Exception:
-            pass
-
-        try:
-            cookies = ctx.cookies()
-            bilibili_cookies = [c for c in cookies if "bilibili" in str(c.get("domain", "")).lower() or "hdslb" in str(c.get("domain", "")).lower()]
-            print(f"[bilibili-login] 当前 profile 里检测到 {len(bilibili_cookies)} 个 B 站相关 cookie。")
-        except Exception:
-            print("[bilibili-login] 已提交登录动作，请确认浏览器中是否仍需验证码/滑块。")
-
-        print("如果还在验证码/滑块页面，请先完成它；完成后回到终端按回车退出并保存 profile。")
-        try:
-            input()
-        finally:
-            ctx.close()
-    return 0
-
-
 def cmd_run_once(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     store = StateStore(cfg.sqlite_path)
@@ -2387,19 +2018,13 @@ def cmd_run_once(args: argparse.Namespace) -> int:
         dynamics = list(dedup_map.values())
         dynamics.sort(key=lambda d: d.timestamp)
 
-        mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
-        if mode == "tieba_chat":
-            desired_targets = {"chat"}
-        elif mode in {"both", "sync"}:
-            desired_targets = {"web", "chat"}
+        use_startup_baseline = bool(getattr(cfg, "enable_dynamic_startup_baseline", True))
+        if use_startup_baseline and _needs_startup_dynamic_baseline(store):
+            _apply_startup_dynamic_baseline(store, dynamics)
+            print("[bili] 已建立启动基线，仅推送启动之后的新动态。")
+            new_items = []
         else:
-            desired_targets = {"web"}
-
-        new_items = [
-            d
-            for d in dynamics
-            if not store.has_delivery_complete("dynamic", d.dynamic_id, desired_targets)
-        ]
+            new_items = [d for d in dynamics if not store.has_posted(d.dynamic_id)]
         if not new_items:
             print("没有新动态需要同步。")
         else:
@@ -2422,128 +2047,27 @@ def cmd_run_once(args: argparse.Namespace) -> int:
                 image_paths, temp_dir = _download_dynamic_images(d.image_urls, max_images=9)
 
                 try:
-                    sent_targets, errors = _send_with_delivery_tracking(
-                        store=store,
-                        item_type="dynamic",
-                        item_key=d.dynamic_id,
-                        cfg=cfg,
+                    _send_payload(
+                        cfg,
                         title=title,
                         body=body,
                         image_paths=image_paths,
-                        desired_targets=desired_targets,
+                        image_urls=list(d.image_urls or []),
+                        dynamic_id=d.dynamic_id,
+                        force_post=True,
                     )
-                    if sent_targets:
-                        if errors:
-                            print(
-                                f"[tieba] 动态 {d.dynamic_id} 部分发送成功，未完成侧："
-                                f"{', '.join(f'{k}: {v}' for k, v in errors.items())}"
-                            )
-                            _cleanup_temp_dir(temp_dir)
-                            return 3
-                    elif errors:
-                        mode_tag = "tieba-chat" if mode == "tieba_chat" else "tieba"
-                        print(
-                            f"[{mode_tag}] 发送失败（dynamic_id={d.dynamic_id}）："
-                            f"{', '.join(f'{k}: {v}' for k, v in errors.items())}"
-                        )
-                        _cleanup_temp_dir(temp_dir)
-                        return 3
+                except Exception as e:
+                    mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
+                    tag = "tieba-chat" if mode == "tieba_chat" else "tieba"
+                    print(f"[{tag}] 发送失败（dynamic_id={d.dynamic_id}）：{e}")
+                    _cleanup_temp_dir(temp_dir)
+                    return 3
                 finally:
                     _cleanup_temp_dir(temp_dir)
 
-                if store.has_delivery_complete("dynamic", d.dynamic_id, desired_targets):
-                    store.mark_posted(d.dynamic_id, int(time.time()))
+                store.mark_posted(d.dynamic_id, int(time.time()))
                 posted += 1
                 print(f"已同步动态 {d.dynamic_id}")
-
-    if bool(getattr(cfg, "enable_topic_watch", False)):
-        topic_urls = [str(x).strip() for x in list(getattr(cfg, "topic_watch_urls", []) or []) if str(x).strip()]
-        level_threshold = max(0, int(getattr(cfg, "topic_watch_level_threshold", 2) or 2))
-        max_alerts = max(1, int(getattr(cfg, "topic_watch_max_alerts_per_run", 3) or 3))
-        desired_targets = {"chat"}
-        alert_items: list[tuple[int, str, str | None, BiliDynamic]] = []
-
-        for url in topic_urls:
-            topic_id, topic_name_hint = _parse_topic_url(url)
-            if not topic_id:
-                print(f"[topic-watch] 无法解析 topic_id: {url}")
-                continue
-            try:
-                items = fetch_topic_dynamics(
-                    topic_id,
-                    limit=dynamic_fetch_limit,
-                    cookie=cfg.bilibili_cookie,
-                    topic_url=url,
-                )
-            except BiliFetchError as e:
-                print(f"[topic-watch] topic_id={topic_id} 抓取失败：{e}")
-                continue
-
-            # 对于抓取到但未解析出作者等级的条目，优先尝试 WBI 签名接口查询，失败后再回退 Playwright（best-effort）
-            uids_to_query: set[int] = set()
-            for d in items:
-                if (d.author_level is None) and (d.author_uid is not None):
-                    uids_to_query.add(int(d.author_uid))
-            if uids_to_query:
-                from .bili_fetcher import fetch_user_level_via_wbi, fetch_user_level_via_playwright
-                remaining: list[int] = []
-                for uid in list(uids_to_query):
-                    try:
-                        lvl = fetch_user_level_via_wbi(uid, cookie=cfg.bilibili_cookie, timeout_sec=8)
-                        if lvl is not None:
-                            for d in items:
-                                if d.author_uid == uid and (d.author_level is None):
-                                    d.author_level = lvl
-                            continue
-                        remaining.append(uid)
-                    except Exception:
-                        remaining.append(uid)
-
-                # 用 Playwright 兜底未解析到的 UID
-                for uid in remaining:
-                    try:
-                        lvl = fetch_user_level_via_playwright(uid, timeout_sec=12, user_data_dir=getattr(cfg, "playwright_user_data_dir", None))
-                        if lvl is not None:
-                            for d in items:
-                                if d.author_uid == uid and (d.author_level is None):
-                                    d.author_level = lvl
-                    except Exception as e:
-                        print(f"[topic-watch] Playwright 查询 UID {uid} 等级失败：{e}")
-
-            for d in items:
-                level = d.author_level
-                # 如果已知等级且高于阈值则跳过；否则（未知等级或低等级）继续处理
-                if level is not None and level > level_threshold:
-                    continue
-                item_key = f"topic:{topic_id}:{d.dynamic_id}"
-                if store.has_delivery_complete("topic_alert", item_key, desired_targets):
-                    continue
-                alert_items.append((int(d.timestamp or 0), item_key, topic_name_hint, d))
-
-        if alert_items:
-            alert_items.sort(key=lambda x: x[0])
-            if len(alert_items) > max_alerts:
-                alert_items = alert_items[-max_alerts:]
-            for _, item_key, topic_name_hint, d in alert_items:
-                title = "话题巡查报警"
-                body = _build_topic_alert_body(cfg, d, topic_name_hint)
-                sent_targets, errors = _send_with_delivery_tracking(
-                    store=store,
-                    item_type="topic_alert",
-                    item_key=item_key,
-                    cfg=cfg,
-                    title=title,
-                    body=body,
-                    image_paths=None,
-                    desired_targets=desired_targets,
-                )
-                if sent_targets and not errors:
-                    print(f"[topic-watch] 已发送报警 {item_key}")
-                elif errors:
-                    print(
-                        f"[topic-watch] 报警发送失败（item_id={item_key}）："
-                        f"{', '.join(f'{k}: {v}' for k, v in errors.items())}"
-                    )
 
     live_pushed = 0
     if cfg.enable_live_push:
@@ -2646,6 +2170,8 @@ def cmd_run_once(args: argparse.Namespace) -> int:
 
 def cmd_run_daemon(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
+    delivery_platform = _get_delivery_platform(cfg)
+    qq_mode = _is_qq_delivery(cfg)
     store = StateStore(cfg.sqlite_path)
     target_uids = get_target_uids(cfg)
 
@@ -2673,51 +2199,10 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
 
     send_queue: queue.Queue[tuple[str, str, str, str, list[str]]] = queue.Queue()
     pending_ids: set[str] = set()
-    pending_topic_ids: set[str] = set()
     pending_lock = threading.Lock()
     appium_lock = threading.Lock()
     uid_cooldown_until: dict[int, float] = {}
     uid_412_hits: dict[int, int] = {}
-    live_audio_monitor: LiveAudioMonitor | None = None
-    live_danmaku_sender: LiveDanmakuAutoSender | None = None
-
-    if bool(getattr(cfg, "enable_live_audio_summary", False)):
-        try:
-            live_audio_monitor = LiveAudioMonitor(cfg, store)
-            print("[live-audio] 已启用直播音频转写与摘要上下文。")
-        except Exception as e:
-            live_audio_monitor = None
-            print(f"[live-audio] 未启用：{e}")
-
-    if bool(getattr(cfg, "enable_live_danmaku_auto_send", False)):
-        if not bool(getattr(cfg, "enable_live_audio_summary", False)):
-            print("[live-danmaku] 已启用，但直播音频转写未开启，自动弹幕链路不会触发。")
-        else:
-            try:
-                def _risk_cb(reason: str) -> bool:
-                    print(f"[live-danmaku] 检测到可能的风控/未登录：{reason}")
-                    try:
-                        user_data_dir = getattr(cfg, "live_danmaku_user_data_dir", None) or getattr(cfg, "playwright_user_data_dir", ".playwright_danmaku")
-                        preferred_channel = getattr(cfg, "playwright_channel", None)
-                        print("[live-danmaku] 正在打开登录页，请在浏览器完成登录。")
-                        init_playwright_profile(user_data_dir, preferred_channel=preferred_channel, open_url="https://passport.bilibili.com/login")
-                    except Exception as e:
-                        print(f"[live-danmaku] 启动登录失败：{e}")
-                        return False
-                    return True
-
-                live_danmaku_sender = LiveDanmakuAutoSender(
-                    cfg,
-                    store,
-                    ai_reply_fn=_ask_ai_reply,
-                    risk_callback=_risk_cb,
-                )
-                if live_audio_monitor is not None:
-                    live_audio_monitor._segment_callback = live_danmaku_sender.enqueue
-                print("[live-danmaku] 已接入直播音频转写触发链路。")
-            except Exception as e:
-                live_danmaku_sender = None
-                print(f"[live-danmaku] 未启用：{e}")
 
     chat_record_enabled = bool((args.chat_record_output or "").strip())
     chat_record_interval = max(5, int(args.chat_record_interval or 30))
@@ -2732,13 +2217,14 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
         if not chat_record_path.exists():
             header = [
                 f"# Chat Record Start @ {time.strftime('%Y-%m-%d %H:%M:%S')}",
-                f"# Channel: {cfg.tieba_channel or cfg.tieba_name}",
+                f"# Channel: {_chat_target_label(cfg)}",
                 "",
             ]
             chat_record_path.write_text("\n".join(header), encoding="utf-8")
         chat_record_seen = _load_seen_fingerprints_from_record_file(chat_record_path)
+        record_tag = "qq-chat" if qq_mode else "tieba-chat"
         print(
-            f"[tieba-chat] 已启用持续记录（同进程）：{chat_record_path}，轮询 {chat_record_interval}s，"
+            f"[{record_tag}] 已启用持续记录（同进程）：{chat_record_path}，轮询 {chat_record_interval}s，"
             f"历史去重 {len(chat_record_seen)} 条"
         )
 
@@ -2749,59 +2235,23 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
             try:
                 if kind == "dynamic":
                     image_paths, temp_dir = _download_dynamic_images(image_urls, max_images=9)
-                    mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
-                    if mode == "tieba_chat":
-                        desired_targets = {"chat"}
-                    elif mode in {"both", "sync"}:
-                        desired_targets = {"web", "chat"}
-                    else:
-                        desired_targets = {"web"}
-                    sent_targets, errors = _send_with_delivery_tracking(
-                        store=store,
-                        item_type="dynamic",
-                        item_key=msg_id,
-                        cfg=cfg,
+                    _send_payload(
+                        cfg,
                         title=title,
                         body=body,
                         image_paths=image_paths,
-                        desired_targets=desired_targets,
+                        image_urls=list(image_urls or []),
+                        dynamic_id=msg_id,
+                        force_post=True,
                     )
-                elif kind == "topic_alert":
-                    desired_targets = {"chat"}
-                    sent_targets, errors = _send_with_delivery_tracking(
-                        store=store,
-                        item_type="topic_alert",
-                        item_key=msg_id,
-                        cfg=cfg,
-                        title=title,
-                        body=body,
-                        image_paths=None,
-                        desired_targets=desired_targets,
-                    )
+                elif (not qq_mode) and ((cfg.tieba_delivery_mode or "").strip().lower() == "tieba_chat"):
+                    with appium_lock:
+                        _send_payload(cfg, title=title, body=body)
                 else:
                     _send_payload(cfg, title=title, body=body)
                 if kind == "dynamic":
-                    if errors:
-                        print(
-                            f"[tieba-chat] 异步发送部分失败（dynamic_id={msg_id}）："
-                            f"{', '.join(f'{k}: {v}' for k, v in errors.items())}"
-                        )
-                        with pending_lock:
-                            pending_ids.discard(msg_id)
-                        continue
-                    if store.has_delivery_complete("dynamic", msg_id, desired_targets):
-                        store.mark_posted(msg_id, int(time.time()))
+                    store.mark_posted(msg_id, int(time.time()))
                     print(f"已同步动态 {msg_id}")
-                elif kind == "topic_alert":
-                    if errors:
-                        print(
-                            f"[tieba-chat] 话题报警发送失败（item_id={msg_id}）："
-                            f"{', '.join(f'{k}: {v}' for k, v in errors.items())}"
-                        )
-                    else:
-                        print(f"[topic-watch] 已发送报警 {msg_id}")
-                    with pending_lock:
-                        pending_topic_ids.discard(msg_id)
                 else:
                     print(f"[live] 已推送 {msg_id}")
             except Exception as e:
@@ -2809,10 +2259,6 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                     print(f"[tieba-chat] 异步发送失败（dynamic_id={msg_id}）：{e}")
                     with pending_lock:
                         pending_ids.discard(msg_id)
-                elif kind == "topic_alert":
-                    print(f"[topic-watch] 异步发送失败（item_id={msg_id}）：{e}")
-                    with pending_lock:
-                        pending_topic_ids.discard(msg_id)
                 else:
                     print(f"[live] 异步推送失败 {msg_id}: {e}")
             finally:
@@ -2821,15 +2267,277 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
 
     threading.Thread(target=sender_worker, daemon=True).start()
 
-    if cfg.enable_ai_reply and (cfg.tieba_delivery_mode or "").strip().lower() == "tieba_chat":
-        from .tieba_chat_sender import read_latest_prefixed_chat_message, read_latest_repeating_chat_message
+    if cfg.enable_ai_reply:
+        if qq_mode:
+            from .qq_onebot_sender import fetch_recent_qq_messages
 
-        print(
-            f"[ai-reply] 已启用，前缀={cfg.ai_trigger_prefix}，轮询={max(1, int(cfg.ai_poll_interval_sec))}s（大小写敏感）"
-        )
-        _urls_for_check = (getattr(cfg, "ai_api_urls", None) or []) + ([cfg.ai_api_url] if getattr(cfg, "ai_api_url", None) else [])
-        if any("api.openai.com" in (u or "") for u in _urls_for_check) and not (cfg.ai_api_key or "").startswith("sk-"):
-            print("[ai-reply] 警告：当前使用 OpenAI URL，但 Key 前缀不是 sk-，请确认是否应改 ai_api_url/ai_api_urls。")
+            print(
+                f"[ai-reply][qq] 已启用，前缀={cfg.ai_trigger_prefix}，轮询={max(1, int(cfg.ai_poll_interval_sec))}s"
+            )
+            if "api.openai.com" in (cfg.ai_api_url or "") and not (cfg.ai_api_key or "").startswith("sk-"):
+                print("[ai-reply][qq] 警告：当前使用 OpenAI URL，但 Key 前缀不是 sk-，请确认是否应改 ai_api_url。")
+
+            def ai_reply_worker_qq() -> None:
+                poll_sec = max(1, int(cfg.ai_poll_interval_sec))
+                fans_query_cooldown_until: dict[str, float] = {}
+                fans_cooldown_sec = 600
+                memory_enabled = bool(getattr(cfg, "ai_short_memory_enabled", True))
+                memory_turns = max(1, min(20, int(getattr(cfg, "ai_short_memory_turns", 8) or 8)))
+                short_memory: deque[dict[str, str]] = deque(maxlen=memory_turns * 2)
+                send_interval_enabled = bool(getattr(cfg, "ai_send_interval_enabled", False))
+                send_interval_sec = max(0.0, float(getattr(cfg, "ai_send_interval_sec", 0.0) or 0.0))
+                last_send_ts = 0.0
+                repeat_check_interval = max(
+                    0.5,
+                    float(getattr(cfg, "ai_echo_repeat_check_interval_sec", 2.5) or 2.5),
+                )
+                next_repeat_check_ts = 0.0
+                schedule_triggers = [
+                    x.strip() for x in list(getattr(cfg, "ai_schedule_trigger_keywords", []) or []) if str(x).strip()
+                ]
+                extra_trigger_keywords = list(
+                    dict.fromkeys(
+                        list(getattr(cfg, "ai_sensitive_words", []) or [])
+                        + schedule_triggers
+                    )
+                )
+                bootstrapped = False
+                seen_message_ids: set[str] = set()
+                _last_msg_id = ""
+
+                def _apply_send_interval() -> None:
+                    nonlocal last_send_ts
+                    if (not send_interval_enabled) or send_interval_sec <= 0:
+                        return
+                    wait = send_interval_sec - (time.time() - last_send_ts)
+                    if wait > 0:
+                        time.sleep(wait)
+
+                def _mark_sent_now() -> None:
+                    nonlocal last_send_ts
+                    last_send_ts = time.time()
+
+                while True:
+                    current_prompt = ""
+                    current_sender = ""
+                    current_is_schedule_query = False
+                    current_is_live_metric_query = False
+                    current_ai_started_ts = 0.0
+                    try:
+                        messages = fetch_recent_qq_messages(
+                            onebot_url=cfg.qq_onebot_url,
+                            group_id=cfg.qq_group_id,
+                            user_id=cfg.qq_user_id,
+                            access_token=cfg.qq_onebot_access_token,
+                            timeout_sec=max(4, int(getattr(cfg, "qq_http_timeout_sec", 10) or 10)),
+                            limit=5,
+                        )
+                        if not messages:
+                            time.sleep(poll_sec)
+                            continue
+
+                        latest_id = str(getattr(messages[-1], "message_id", "") or "")
+                        if not bootstrapped:
+                            _last_msg_id = latest_id
+                            seen_message_ids = {str(getattr(m, "message_id", "") or "") for m in messages}
+                            bootstrapped = True
+                            time.sleep(poll_sec)
+                            continue
+
+                        if latest_id == _last_msg_id:
+                            time.sleep(poll_sec)
+                            continue
+
+                        _last_msg_id = latest_id
+
+                        new_messages = [m for m in messages if str(getattr(m, "message_id", "") or "") not in seen_message_ids]
+                        for m in new_messages:
+                            seen_message_ids.add(str(getattr(m, "message_id", "") or ""))
+                        if len(seen_message_ids) > 5000:
+                            seen_message_ids = set(list(seen_message_ids)[-3500:])
+
+                        hit = _find_latest_qq_trigger_message(new_messages, cfg.ai_trigger_prefix, extra_trigger_keywords)
+                        if not hit:
+                            now_ts = time.time()
+                            if bool(getattr(cfg, "ai_echo_repeat_enabled", True)) and now_ts >= next_repeat_check_ts:
+                                next_repeat_check_ts = now_ts + repeat_check_interval
+                                repeat_hit = _find_latest_qq_repeat_message(messages, min_repeat=max(3, int(getattr(cfg, "ai_echo_repeat_min_count", 3) or 3)))
+                                if repeat_hit:
+                                    rep_fp, rep_msg, rep_sender, rep_count = repeat_hit
+                                    rep_sender_label = (rep_sender or "未知用户").strip()
+                                    if _is_ignored_sender(rep_sender_label, list(getattr(cfg, "ai_ignore_senders", []) or [])):
+                                        time.sleep(poll_sec)
+                                        continue
+                                    if not store.has_replied_chat_message(rep_fp):
+                                        echo_reply = _stylize_digits_non_numeric(rep_msg)
+                                        _apply_send_interval()
+                                        _send_chat_message_via_smoke_channel(cfg, echo_reply, max_attempts=2, single_shot=True)
+                                        _mark_sent_now()
+                                        store.mark_replied_chat_message(rep_fp, int(time.time()))
+                                        print(
+                                            f"[ai-reply][qq][echo] 检测到连续复读 {rep_count} 条，已跟读：{(rep_msg[:40] + '...') if len(rep_msg) > 40 else rep_msg}"
+                                        )
+                            time.sleep(poll_sec)
+                            continue
+
+                        fingerprint, prompt, sender_id = hit
+                        sender_label = (sender_id or "未知用户").strip()
+                        is_fans_query = _is_fans_query(prompt)
+                        current_prompt = prompt
+                        current_sender = sender_label
+                        current_is_schedule_query = _is_schedule_query(prompt)
+                        current_is_live_metric_query = _is_live_metric_query(prompt)
+                        preview = (prompt[:50] + "...") if len(prompt) > 50 else prompt
+                        print(f"[ai-reply][qq][detected] sender={sender_label} content={preview}")
+                        if _is_ignored_sender(sender_label, list(getattr(cfg, "ai_ignore_senders", []) or [])):
+                            time.sleep(poll_sec)
+                            continue
+
+                        if is_fans_query:
+                            sender_token = _normalize_sender_token(sender_label) or "unknown"
+                            now_ts = time.time()
+                            blocked_until = float(fans_query_cooldown_until.get(sender_token, 0.0) or 0.0)
+                            if blocked_until > now_ts:
+                                time.sleep(poll_sec)
+                                continue
+
+
+                        time_context = _build_ai_time_context()
+                        schedule_context = ""
+                        fans_context = ""
+                        live_metric_context = ""
+                        web_search_context = ""
+                        fans_direct_packets: list[str] = []
+                        schedule_force_reply = ""
+                        live_metric_force_reply = ""
+                        live_metric_direct_reply = ""
+
+                        if current_is_schedule_query:
+                            try:
+                                schedule_text = _fetch_asoul_live_schedule(
+                                    timeout_sec=max(5, int(getattr(cfg, "ai_schedule_timeout_sec", 15) or 15)),
+                                    urls=list(getattr(cfg, "ai_schedule_urls", []) or []),
+                                    proxy_url=(getattr(cfg, "ai_schedule_proxy", None) or "").strip() or None,
+                                )
+                                latest_dt = _latest_schedule_datetime(schedule_text)
+                                stale_cutoff = datetime.now() - timedelta(days=2)
+                                schedule_context = _build_schedule_targeted_context(prompt, schedule_text)
+                                if latest_dt is not None and latest_dt < stale_cutoff:
+                                    stale_note = (
+                                        f"\n\n[日程源时效提示]\n"
+                                        f"当前抓到的最新日程时间为：{latest_dt.strftime('%Y-%m-%d %H:%M')}。"
+                                        "来源可能尚未更新到当天，请在回答中明确提示这一点。"
+                                    )
+                                    schedule_context = (schedule_context or "") + stale_note
+                            except Exception:
+                                schedule_force_reply = (
+                                    "我现在无法连通 asoulcalendar.com 的日程页面，"
+                                    "本次无法给出基于日程网站的数据回答。"
+                                    "请稍后再问一次，或手动查看 https://asoulcalendar.com/latest 。"
+                                )
+
+                        if is_fans_query:
+                            try:
+                                _collect_fans_hourly_snapshot(store, cfg, target_uids)
+                            except Exception:
+                                pass
+                            fans_context = _build_fans_context(store, cfg, target_uids)
+                            fans_direct_packets = _build_fans_direct_packets(prompt, store, cfg, target_uids)
+
+                        if (not is_fans_query) and (not current_is_schedule_query) and current_is_live_metric_query:
+                            direct_reply, _ = _build_live_metric_direct_reply(cfg, prompt, target_uids)
+                            if direct_reply:
+                                live_metric_direct_reply = direct_reply
+                            if not live_metric_direct_reply:
+                                metric_ctx, metric_reason = _build_live_metric_targeted_context(cfg, prompt, target_uids)
+                                if metric_ctx:
+                                    live_metric_context = metric_ctx
+                                    if metric_reason == "no-member-match":
+                                        live_metric_force_reply = (
+                                            "我只能查询当前监听成员的直播应收/同接。"
+                                            "请在问题里带成员名，比如“嘉然这场直播应收和同接”。"
+                                        )
+                                else:
+                                    live_metric_force_reply = "我现在没拿到可用的直播应收/同接数据，请稍后再问一次。"
+
+                        if (not is_fans_query) and (not current_is_schedule_query) and (not current_is_live_metric_query):
+                            web_search_context, _ = _maybe_build_web_search_context(cfg, prompt)
+
+                        ai_user_message = (
+                            f"{time_context}\n"
+                            f"发送者ID: {sender_label}\n"
+                            f"用户消息: {prompt}"
+                            f"{schedule_context}"
+                            f"{fans_context}"
+                            f"{live_metric_context}"
+                            f"{web_search_context}"
+                        )
+
+                        if schedule_force_reply:
+                            reply = schedule_force_reply
+                        elif live_metric_direct_reply:
+                            reply = live_metric_direct_reply
+                        elif live_metric_force_reply and (not live_metric_context or "带成员名" in live_metric_force_reply):
+                            reply = live_metric_force_reply
+                        elif fans_direct_packets:
+                            for packet in fans_direct_packets:
+                                packet = _stylize_digits_non_numeric(packet)
+                                _apply_send_interval()
+                                _send_chat_message_via_smoke_channel(cfg, packet, max_attempts=3, single_shot=True)
+                                _mark_sent_now()
+                            sender_token = _normalize_sender_token(sender_label) or "unknown"
+                            fans_query_cooldown_until[sender_token] = time.time() + fans_cooldown_sec
+                            if memory_enabled:
+                                short_memory.append({"role": "user", "content": f"发送者ID: {sender_label}\n用户消息: {prompt}"})
+                                short_memory.append({"role": "assistant", "content": f"已分包回复粉丝统计，共 {len(fans_direct_packets)} 条。"})
+                            time.sleep(poll_sec)
+                            continue
+                        else:
+                            recent_messages = list(short_memory) if memory_enabled else []
+                            current_ai_started_ts = time.time()
+                            reply = _ask_ai_reply(
+                                cfg,
+                                ai_user_message,
+                                recent_messages=recent_messages,
+                                timeout_override_sec=max(8, int(getattr(cfg, "ai_worker_timeout_sec", 10) or 10)),
+                                retries_override=max(1, int(getattr(cfg, "ai_worker_retries", 1) or 1)),
+                            )
+
+                        reply = _stylize_digits_non_numeric(reply)
+                        print(f"[ai-reply][qq] 回复长度={len(reply)}字")
+                        _apply_send_interval()
+                        _send_chat_message_via_smoke_channel(cfg, reply, max_attempts=3, single_shot=False)
+                        _mark_sent_now()
+                        if memory_enabled:
+                            short_memory.append({"role": "user", "content": f"发送者ID: {sender_label}\n用户消息: {prompt}"})
+                            short_memory.append({"role": "assistant", "content": reply})
+                    except Exception as e:
+                        msg = str(e).splitlines()[0] if str(e) else repr(e)
+                        print(f"[ai-reply][qq] 处理失败：{msg}")
+                        if current_prompt:
+                            fallback = "我这边刚刚请求超时/失败了，正在重试链路。你可以稍后再问一次。"
+                            if current_is_schedule_query:
+                                fallback = "我刚刚查询日程时超时了，请稍后再问一次。"
+                            elif current_is_live_metric_query:
+                                fallback = "我刚刚查询直播应收/同接时失败了，请稍后再问一次，并尽量带上成员名。"
+                            try:
+                                _apply_send_interval()
+                                _send_chat_message_via_smoke_channel(cfg, _stylize_digits_non_numeric(fallback), max_attempts=2, single_shot=True)
+                                _mark_sent_now()
+                            except Exception:
+                                pass
+                    time.sleep(poll_sec)
+
+            threading.Thread(target=ai_reply_worker_qq, daemon=True).start()
+
+        elif (cfg.tieba_delivery_mode or "").strip().lower() == "tieba_chat":
+            from .tieba_chat_sender import read_latest_prefixed_chat_message, read_latest_repeating_chat_message
+
+            print(
+                f"[ai-reply] 已启用，前缀={cfg.ai_trigger_prefix}，轮询={max(1, int(cfg.ai_poll_interval_sec))}s（大小写敏感）"
+            )
+            if "api.openai.com" in (cfg.ai_api_url or "") and not (cfg.ai_api_key or "").startswith("sk-"):
+                print("[ai-reply] 警告：当前使用 OpenAI URL，但 Key 前缀不是 sk-，请确认是否应改 ai_api_url。")
 
         def ai_reply_worker() -> None:
             poll_sec = max(1, int(cfg.ai_poll_interval_sec))
@@ -2853,12 +2561,10 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
             schedule_triggers = [
                 x.strip() for x in list(getattr(cfg, "ai_schedule_trigger_keywords", []) or []) if str(x).strip()
             ]
-            favor_query_keyword = str(getattr(cfg, "ai_favorability_query_keyword", "查询小艾好感度") or "").strip()
             extra_trigger_keywords = list(
                 dict.fromkeys(
                     list(getattr(cfg, "ai_sensitive_words", []) or [])
                     + schedule_triggers
-                    + ([favor_query_keyword] if favor_query_keyword else [])
                 )
             )
 
@@ -2889,7 +2595,6 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                     current_sender = ""
                     current_is_schedule_query = False
                     current_is_live_metric_query = False
-                    current_is_live_audio_query = False
                     current_ai_started_ts = 0.0
                     use_ui_fallback = (loop_idx % ui_fallback_every_n == 0)
                     if use_ui_fallback:
@@ -2976,7 +2681,6 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                     current_sender = sender_label
                     current_is_schedule_query = _is_schedule_query(prompt)
                     current_is_live_metric_query = _is_live_metric_query(prompt)
-                    current_is_live_audio_query = is_live_audio_query(prompt, cfg)
                     preview = (prompt[:50] + "...") if len(prompt) > 50 else prompt
                     print(f"[ai-reply][detected] sender={sender_label} content={preview}")
                     if (not is_fans_query) and store.has_replied_chat_message(fingerprint):
@@ -3002,93 +2706,19 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                             time.sleep(poll_sec)
                             continue
 
-                    favor_enabled = bool(getattr(cfg, "ai_favorability_enabled", True))
-                    favor_score = 0
-                    favor_interactions = 0
-                    favor_level = "一般"
-                    favor_tone_hint = "语气中性、礼貌"
-                    if favor_enabled:
-                        sender_token = _normalize_sender_token(sender_label) or "unknown"
-                        now_ts = int(time.time())
-                        min_score = int(getattr(cfg, "ai_favorability_min_score", -30) or -30)
-                        max_score = int(getattr(cfg, "ai_favorability_max_score", 30) or 30)
-                        max_senders = [
-                            _normalize_sender_token(x)
-                            for x in (getattr(cfg, "ai_favorability_max_senders", None) or [])
-                            if str(x).strip()
-                        ]
-                        if sender_token in max_senders:
-                            favor_score, favor_interactions = store.set_favorability(
-                                sender_token,
-                                max_score,
-                                now_ts,
-                            )
-                            favor_level, favor_tone_hint = _favorability_level(favor_score)
-                        elif _is_favorability_query(prompt, cfg):
-                            favor_score, favor_interactions = store.update_favorability(
-                                sender_token,
-                                0,
-                                now_ts,
-                                min_score=min_score,
-                                max_score=max_score,
-                            )
-                            favor_level, _ = _favorability_level(favor_score)
-                            reply = _build_favorability_query_reply(
-                                sender_label,
-                                favor_score,
-                                favor_interactions,
-                                favor_level,
-                            )
-                            reply = _stylize_digits_non_numeric(reply)
-                            try:
-                                with appium_lock:
-                                    _apply_send_interval()
-                                    _send_chat_message_via_smoke_channel(
-                                        cfg,
-                                        reply,
-                                        max_attempts=2,
-                                        single_shot=True,
-                                    )
-                                    _mark_sent_now()
-                                store.mark_replied_chat_message(fingerprint, int(time.time()))
-                            except Exception as send_err:
-                                print(f"[ai-reply][favorability-send-failed] {send_err}")
-                            time.sleep(poll_sec)
-                            continue
-                        else:
-                            delta = _compute_favorability_delta(prompt, cfg)
-                            favor_score, favor_interactions = store.update_favorability(
-                                sender_token,
-                                delta,
-                                now_ts,
-                                min_score=min_score,
-                                max_score=max_score,
-                            )
-                            favor_level, favor_tone_hint = _favorability_level(favor_score)
-
                     # 按“只传一次”语义，在调用 AI 前先落库占位，避免同内容重复传给 AI。
                     # 粉丝数问题允许重复提问，不写入去重名单。
                     if not is_fans_query:
                         store.mark_replied_chat_message(fingerprint, int(time.time()))
                     time_context = _build_ai_time_context()
-                    favor_context = ""
-                    if favor_enabled:
-                        favor_context = _build_favorability_context(
-                            favor_score,
-                            favor_interactions,
-                            favor_level,
-                            favor_tone_hint,
-                        )
                     schedule_context = ""
                     fans_context = ""
                     live_metric_context = ""
-                    live_audio_context = ""
                     web_search_context = ""
                     fans_direct_packets: list[str] = []
                     schedule_force_reply = ""
                     live_metric_force_reply = ""
                     live_metric_direct_reply = ""
-                    live_audio_force_reply = ""
                     if current_is_schedule_query:
                         try:
                             schedule_text = _fetch_asoul_live_schedule(
@@ -3163,18 +2793,7 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                                 if metric_reason:
                                     print(f"[ai-reply][live-metric] 上下文构建失败：{metric_reason}")
 
-                    if (not is_fans_query) and (not current_is_schedule_query) and (not current_is_live_metric_query) and current_is_live_audio_query:
-                        live_audio_context, audio_reason = build_live_audio_context(store, cfg, prompt, target_uids)
-                        if live_audio_context:
-                            print(f"[ai-reply][live-audio] 已注入直播音频上下文：{audio_reason}")
-                        else:
-                            live_audio_force_reply = (
-                                "我还没有抓到可用的直播音频转写，请稍等一会儿再问。"
-                            )
-                            if audio_reason:
-                                print(f"[ai-reply][live-audio] 上下文构建失败：{audio_reason}")
-
-                    if (not is_fans_query) and (not current_is_schedule_query) and (not current_is_live_metric_query) and (not current_is_live_audio_query):
+                    if (not is_fans_query) and (not current_is_schedule_query) and (not current_is_live_metric_query):
                         web_search_context, web_reason = _maybe_build_web_search_context(cfg, prompt)
                         if web_search_context:
                             print("[ai-reply][web] 已注入联网检索上下文。")
@@ -3184,12 +2803,10 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                     ai_user_message = (
                         f"{time_context}\n"
                         f"发送者ID: {sender_label}\n"
-                        f"{favor_context}"
                         f"用户消息: {prompt}"
                         f"{schedule_context}"
                         f"{fans_context}"
                         f"{live_metric_context}"
-                        f"{live_audio_context}"
                         f"{web_search_context}"
                     )
                     print(f"[ai-reply][to-ai] fingerprint={fingerprint[:10]} sender={sender_label} prompt={preview}")
@@ -3202,9 +2819,6 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                     elif live_metric_force_reply and (not live_metric_context or "带成员名" in live_metric_force_reply):
                         reply = live_metric_force_reply
                         print("[ai-reply][live-metric] 使用定向兜底回复。")
-                    elif live_audio_force_reply and (not live_audio_context):
-                        reply = live_audio_force_reply
-                        print("[ai-reply][live-audio] 使用兜底回复。")
                     elif fans_direct_packets:
                         print(f"[ai-reply][fans] 分包发送 {len(fans_direct_packets)} 条。")
                         with appium_lock:
@@ -3306,11 +2920,6 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                                 "我刚刚查询直播应收/同接时失败了，"
                                 "请稍后再问一次，并尽量带上成员名。"
                             )
-                        elif current_is_live_audio_query:
-                            fallback = (
-                                "我刚刚抓取直播音频转写时失败了，"
-                                "请稍后再问一次，我会继续尝试读取直播内容。"
-                            )
                         fallback = _stylize_digits_non_numeric(fallback)
                         try:
                             with appium_lock:
@@ -3326,7 +2935,8 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                             print(f"[ai-reply][fallback-send-failed] {send_err}")
                 time.sleep(poll_sec)
 
-        threading.Thread(target=ai_reply_worker, daemon=True).start()
+        if not qq_mode:
+            threading.Thread(target=ai_reply_worker, daemon=True).start()
 
     print(f"开始轮询：每 {interval} 秒抓取一次")
     if not cfg.enable_dynamic_polling:
@@ -3376,21 +2986,18 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                 dynamics = list(dedup_map.values())
                 dynamics.sort(key=lambda d: d.timestamp)
 
-                mode = (cfg.tieba_delivery_mode or "tieba_post").strip().lower()
-                if mode == "tieba_chat":
-                    desired_targets = {"chat"}
-                elif mode in {"both", "sync"}:
-                    desired_targets = {"web", "chat"}
+                use_startup_baseline = bool(getattr(cfg, "enable_dynamic_startup_baseline", True))
+                if use_startup_baseline and _needs_startup_dynamic_baseline(store):
+                    _apply_startup_dynamic_baseline(store, dynamics)
+                    print("[bili] 已建立启动基线，仅推送启动之后的新动态。")
+                    new_items = []
                 else:
-                    desired_targets = {"web"}
-
-                with pending_lock:
-                    new_items = [
-                        d
-                        for d in dynamics
-                        if (not store.has_delivery_complete("dynamic", d.dynamic_id, desired_targets))
-                        and (d.dynamic_id not in pending_ids)
-                    ]
+                    with pending_lock:
+                        new_items = [
+                            d
+                            for d in dynamics
+                            if (not store.has_posted(d.dynamic_id)) and (d.dynamic_id not in pending_ids)
+                        ]
 
                 if new_items:
                     if len(new_items) > cfg.max_posts_per_run:
@@ -3419,7 +3026,7 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                 print("[bili] 所有 UID 均无可用动态。")
 
         # 直播状态检测保持同步更新，推送动作同样入队。
-        if cfg.enable_live_push or live_audio_monitor is not None:
+        if cfg.enable_live_push:
             try:
                 statuses = fetch_live_statuses(target_uids, cookie=cfg.bilibili_cookie)
                 now_ts = int(time.time())
@@ -3465,16 +3072,6 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                     if st.is_live:
                         _update_live_session_stats(store, uid, st, now_ts, cfg.bilibili_cookie)
 
-                    if live_audio_monitor is not None:
-                        live_audio_monitor.update_live_room(
-                            uid=uid,
-                            is_live=bool(st.is_live),
-                            room_url=st.room_url,
-                            room_title=st.title,
-                            display_name=st.uname or str(uid),
-                            now_ts=now_ts,
-                        )
-
                     if prev and (not st.is_live) and cfg.enable_live_offline_push:
                         author = st.uname or str(uid)
                         title = f"{author} 下播提醒"
@@ -3504,20 +3101,33 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
         if chat_record_enabled and chat_record_path is not None and time.time() >= next_chat_record_ts:
             next_chat_record_ts = time.time() + chat_record_interval
             try:
-                from .tieba_chat_sender import export_visible_chat_messages
+                if qq_mode:
+                    from .qq_onebot_sender import fetch_recent_qq_messages
 
-                with appium_lock:
-                    records = export_visible_chat_messages(
-                        appium_server_url=cfg.appium_server_url,
-                        device_name=cfg.android_device_name,
-                        platform_version=cfg.android_platform_version,
-                        udid=cfg.android_udid,
-                        adb_path=cfg.android_adb_path,
-                        app_package=cfg.tieba_app_package,
-                        app_activity=cfg.tieba_app_activity,
-                        tieba_name=cfg.tieba_name,
-                        channel_name=cfg.tieba_channel,
+                    msgs = fetch_recent_qq_messages(
+                        onebot_url=cfg.qq_onebot_url,
+                        group_id=cfg.qq_group_id,
+                        user_id=cfg.qq_user_id,
+                        access_token=cfg.qq_onebot_access_token,
+                        timeout_sec=max(4, int(getattr(cfg, "qq_http_timeout_sec", 10) or 10)),
+                        limit=60,
                     )
+                    records = [((m.sender or m.sender_user_id), m.text) for m in msgs]
+                else:
+                    from .tieba_chat_sender import export_visible_chat_messages
+
+                    with appium_lock:
+                        records = export_visible_chat_messages(
+                            appium_server_url=cfg.appium_server_url,
+                            device_name=cfg.android_device_name,
+                            platform_version=cfg.android_platform_version,
+                            udid=cfg.android_udid,
+                            adb_path=cfg.android_adb_path,
+                            app_package=cfg.tieba_app_package,
+                            app_activity=cfg.tieba_app_activity,
+                            tieba_name=cfg.tieba_name,
+                            channel_name=cfg.tieba_channel,
+                        )
 
                 ts = time.strftime("%Y-%m-%d %H:%M:%S")
                 new_lines: list[str] = []
@@ -3542,9 +3152,11 @@ def cmd_run_daemon(args: argparse.Namespace) -> int:
                 if new_lines:
                     with chat_record_path.open("a", encoding="utf-8") as f:
                         f.write("\n".join(new_lines) + "\n")
-                    print(f"[tieba-chat] 持续记录追加 {new_count} 条，累计去重指纹 {len(chat_record_seen)}")
+                    tag = "qq-chat" if qq_mode else "tieba-chat"
+                    print(f"[{tag}] 持续记录追加 {new_count} 条，累计去重指纹 {len(chat_record_seen)}")
             except Exception as e:
-                print(f"[tieba-chat] 持续记录失败：{e}")
+                tag = "qq-chat" if qq_mode else "tieba-chat"
+                print(f"[{tag}] 持续记录失败：{e}")
 
         time.sleep(interval)
 
@@ -3556,44 +3168,60 @@ def cmd_chat_smoke(args: argparse.Namespace) -> int:
     try:
         _send_chat_message_via_smoke_channel(cfg, msg, max_attempts=3)
     except Exception as e:
-        print(f"[tieba-chat] smoke 失败：{e}")
+        print(f"[chat] smoke 失败：{e}")
         return 4
 
-    print("[tieba-chat] smoke 成功")
+    print("[chat] smoke 成功")
     return 0
 
 
 def cmd_chat_export(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    from .tieba_chat_sender import export_visible_chat_messages
 
     output_path = Path(args.output).expanduser() if args.output else Path(
         f"chat_export_{time.strftime('%Y%m%d_%H%M%S')}.txt"
     )
 
     try:
-        records = export_visible_chat_messages(
-            appium_server_url=cfg.appium_server_url,
-            device_name=cfg.android_device_name,
-            platform_version=cfg.android_platform_version,
-            udid=cfg.android_udid,
-            adb_path=cfg.android_adb_path,
-            app_package=cfg.tieba_app_package,
-            app_activity=cfg.tieba_app_activity,
-            tieba_name=cfg.tieba_name,
-            channel_name=cfg.tieba_channel,
-        )
+        if _is_qq_delivery(cfg):
+            from .qq_onebot_sender import fetch_recent_qq_messages
+
+            msgs = fetch_recent_qq_messages(
+                onebot_url=cfg.qq_onebot_url,
+                group_id=cfg.qq_group_id,
+                user_id=cfg.qq_user_id,
+                access_token=cfg.qq_onebot_access_token,
+                timeout_sec=max(4, int(getattr(cfg, "qq_http_timeout_sec", 10) or 10)),
+                limit=80,
+            )
+            records = [((m.sender or m.sender_user_id), m.text) for m in msgs]
+        else:
+            from .tieba_chat_sender import export_visible_chat_messages
+
+            records = export_visible_chat_messages(
+                appium_server_url=cfg.appium_server_url,
+                device_name=cfg.android_device_name,
+                platform_version=cfg.android_platform_version,
+                udid=cfg.android_udid,
+                adb_path=cfg.android_adb_path,
+                app_package=cfg.tieba_app_package,
+                app_activity=cfg.tieba_app_activity,
+                tieba_name=cfg.tieba_name,
+                channel_name=cfg.tieba_channel,
+            )
     except Exception as e:
-        print(f"[tieba-chat] 导出失败：{e}")
+        tag = "qq-chat" if _is_qq_delivery(cfg) else "tieba-chat"
+        print(f"[{tag}] 导出失败：{e}")
         return 4
 
     if not records:
-        print("[tieba-chat] 未识别到可导出的聊天消息。")
+        tag = "qq-chat" if _is_qq_delivery(cfg) else "tieba-chat"
+        print(f"[{tag}] 未识别到可导出的聊天消息。")
         return 0
 
     lines = [
         f"# Chat Export @ {time.strftime('%Y-%m-%d %H:%M:%S')}",
-        f"# Channel: {cfg.tieba_channel or cfg.tieba_name}",
+        f"# Channel: {_chat_target_label(cfg)}",
         f"# Count: {len(records)}",
         "",
     ]
@@ -3604,7 +3232,8 @@ def cmd_chat_export(args: argparse.Namespace) -> int:
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"[tieba-chat] 导出成功：{output_path}（{len(records)} 条）")
+    tag = "qq-chat" if _is_qq_delivery(cfg) else "tieba-chat"
+    print(f"[{tag}] 导出成功：{output_path}（{len(records)} 条）")
     return 0
 
 
@@ -3657,7 +3286,6 @@ def _load_seen_fingerprints_from_record_file(path: Path) -> set[str]:
 
 def cmd_chat_record_daemon(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    from .tieba_chat_sender import export_visible_chat_messages
 
     output_path = Path(args.output).expanduser() if args.output else Path(
         f"chat_record_{time.strftime('%Y%m%d')}.txt"
@@ -3668,31 +3296,48 @@ def cmd_chat_record_daemon(args: argparse.Namespace) -> int:
     if not output_path.exists():
         header = [
             f"# Chat Record Start @ {time.strftime('%Y-%m-%d %H:%M:%S')}",
-            f"# Channel: {cfg.tieba_channel or cfg.tieba_name}",
+            f"# Channel: {_chat_target_label(cfg)}",
             "",
         ]
         output_path.write_text("\n".join(header), encoding="utf-8")
 
     seen = _load_seen_fingerprints_from_record_file(output_path)
-    print(f"[tieba-chat] 持续记录已启动（用户名-消息模式）：{output_path}，轮询 {interval}s")
+    tag = "qq-chat" if _is_qq_delivery(cfg) else "tieba-chat"
+    print(f"[{tag}] 持续记录已启动（用户名-消息模式）：{output_path}，轮询 {interval}s")
     if seen:
-        print(f"[tieba-chat] 已加载历史去重指纹 {len(seen)} 条")
+        print(f"[{tag}] 已加载历史去重指纹 {len(seen)} 条")
 
     while True:
         try:
-            records = export_visible_chat_messages(
-                appium_server_url=cfg.appium_server_url,
-                device_name=cfg.android_device_name,
-                platform_version=cfg.android_platform_version,
-                udid=cfg.android_udid,
-                adb_path=cfg.android_adb_path,
-                app_package=cfg.tieba_app_package,
-                app_activity=cfg.tieba_app_activity,
-                tieba_name=cfg.tieba_name,
-                channel_name=cfg.tieba_channel,
-            )
+            if _is_qq_delivery(cfg):
+                from .qq_onebot_sender import fetch_recent_qq_messages
+
+                msgs = fetch_recent_qq_messages(
+                    onebot_url=cfg.qq_onebot_url,
+                    group_id=cfg.qq_group_id,
+                    user_id=cfg.qq_user_id,
+                    access_token=cfg.qq_onebot_access_token,
+                    timeout_sec=max(4, int(getattr(cfg, "qq_http_timeout_sec", 10) or 10)),
+                    limit=80,
+                )
+                records = [((m.sender or m.sender_user_id), m.text) for m in msgs]
+            else:
+                from .tieba_chat_sender import export_visible_chat_messages
+
+                records = export_visible_chat_messages(
+                    appium_server_url=cfg.appium_server_url,
+                    device_name=cfg.android_device_name,
+                    platform_version=cfg.android_platform_version,
+                    udid=cfg.android_udid,
+                    adb_path=cfg.android_adb_path,
+                    app_package=cfg.tieba_app_package,
+                    app_activity=cfg.tieba_app_activity,
+                    tieba_name=cfg.tieba_name,
+                    channel_name=cfg.tieba_channel,
+                )
         except Exception as e:
-            print(f"[tieba-chat] 持续记录失败：{e}")
+            tag = "qq-chat" if _is_qq_delivery(cfg) else "tieba-chat"
+            print(f"[{tag}] 持续记录失败：{e}")
             time.sleep(interval)
             continue
 
@@ -3720,7 +3365,8 @@ def cmd_chat_record_daemon(args: argparse.Namespace) -> int:
         if new_lines:
             with output_path.open("a", encoding="utf-8") as f:
                 f.write("\n".join(new_lines) + "\n")
-            print(f"[tieba-chat] 追加 {new_count} 条用户名-消息记录，累计缓存指纹 {len(seen)}")
+            tag = "qq-chat" if _is_qq_delivery(cfg) else "tieba-chat"
+            print(f"[{tag}] 追加 {new_count} 条用户名-消息记录，累计缓存指纹 {len(seen)}")
 
         time.sleep(interval)
 
@@ -3733,14 +3379,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p1 = sub.add_parser("init-tieba-session", help="打开浏览器手动登录贴吧并保存会话")
     p1.set_defaults(func=cmd_init_tieba_session)
-
-    p1b = sub.add_parser("init-bilibili-session", help="用账号密码登录 B 站并保存到长期 profile")
-    p1b.add_argument("--username", default="", help="B 站账号或手机号；不填则交互输入")
-    p1b.add_argument("--password", default="", help="B 站密码；不填则交互输入")
-    p1b.set_defaults(func=cmd_init_bilibili_session)
-
-    p1c = sub.add_parser("sync-bilibili-cookie", help="从 Playwright profile 同步 B站 Cookie 到配置文件")
-    p1c.set_defaults(func=cmd_sync_bilibili_cookie)
 
     p2 = sub.add_parser("run-once", help="抓取一次并同步新动态")
     p2.set_defaults(func=cmd_run_once)

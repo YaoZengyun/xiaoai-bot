@@ -10,6 +10,8 @@
 - 本地去重（SQLite）防止重复发帖
 - 将新动态自动发到指定贴吧（发新帖）
 - 使用模拟器 + 贴吧 App 将新动态发送到聊天频道（`tieba_chat` 模式）
+- 支持通过 QQ OneBot（NapCat/go-cqhttp）发送到 QQ 群/私聊（`delivery_platform: qq_onebot`）
+- QQ 模式下支持 `chat-smoke`、`chat-export`、`chat-record-daemon`、AI 自动回复
 - 视频动态会尽量提取并附带视频标题
 - 可选直播开播推送（仅在检测到离线 -> 开播时推送一次）
 - 可选直播音频转写与总结（录制直播音频分段并注入 AI 上下文）
@@ -58,11 +60,19 @@ python -m playwright install chromium
 Copy-Item .\config.example.yaml .\config.yaml
 ```
 
+如果要迁移到 QQ（OneBot）发送，请至少设置：
+
+- `delivery_platform: "qq_onebot"`
+- `qq_onebot_url: "http://127.0.0.1:3000"`（按你的 OneBot 服务实际地址修改）
+- `qq_group_id` 或 `qq_user_id`（至少一个）
+
 5) 初始化贴吧登录会话（会弹出浏览器）
 
 ```powershell
 python -m src.main init-tieba-session --config .\config.yaml
 ```
+
+如果使用 QQ OneBot 模式，此步骤可跳过。
 
 6) 运行一次（抓取并发帖）
 
@@ -162,6 +172,10 @@ appium
 ```powershell
 python -m src.main --config .\config.yaml chat-smoke --message "连通性测试"
 ```
+
+说明：`chat-smoke` 会自动按 `delivery_platform` 走贴吧或 QQ。
+
+QQ 模式下，聊天导出/持续记录/AI 监听依赖 OneBot 提供历史消息接口（如 `get_group_msg_history`）。
 
 6) 正式同步
 

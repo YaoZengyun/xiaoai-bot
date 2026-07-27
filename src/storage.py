@@ -28,17 +28,6 @@ class StateStore:
             )
             conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS delivery_status (
-                    item_type TEXT NOT NULL,
-                    item_key TEXT NOT NULL,
-                    web_sent_at INTEGER NOT NULL DEFAULT 0,
-                    chat_sent_at INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY(item_type, item_key)
-                );
-                """
-            )
-            conn.execute(
-                """
                 CREATE TABLE IF NOT EXISTS live_status (
                     uid INTEGER PRIMARY KEY,
                     is_live INTEGER NOT NULL,
@@ -62,31 +51,6 @@ class StateStore:
                 );
                 """
             )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS live_audio_segments (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    uid INTEGER NOT NULL,
-                    captured_at INTEGER NOT NULL,
-                    room_title TEXT,
-                    room_url TEXT,
-                    transcript TEXT NOT NULL
-                );
-                """
-            )
-            # ensure file_path column exists for archived audio files
-            cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(live_audio_segments);").fetchall() if len(row) > 1}
-            if "file_path" not in cols:
-                try:
-                    conn.execute("ALTER TABLE live_audio_segments ADD COLUMN file_path TEXT;")
-                except Exception:
-                    pass
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_live_audio_segments_uid_time
-                ON live_audio_segments(uid, captured_at DESC);
-                """
-            )
             cols = {
                 str(row[1])
                 for row in conn.execute("PRAGMA table_info(live_session_stats);").fetchall()
@@ -101,16 +65,6 @@ class StateStore:
                 CREATE TABLE IF NOT EXISTS replied_chat_messages (
                     fingerprint TEXT PRIMARY KEY,
                     replied_at INTEGER NOT NULL
-                );
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS favorability (
-                    sender_token TEXT PRIMARY KEY,
-                    score INTEGER NOT NULL,
-                    interactions INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
                 );
                 """
             )
@@ -136,21 +90,27 @@ class StateStore:
             )
             conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS live_danmaku_events (
+                CREATE TABLE IF NOT EXISTS live_audio_segments (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     uid INTEGER NOT NULL,
-                    room_id TEXT,
-                    transcript_hash TEXT NOT NULL,
-                    danmaku_text TEXT NOT NULL,
-                    sent_at INTEGER NOT NULL,
-                    UNIQUE(uid, transcript_hash)
+                    captured_at INTEGER NOT NULL,
+                    room_title TEXT,
+                    room_url TEXT,
+                    transcript TEXT NOT NULL,
+                    file_path TEXT
                 );
                 """
             )
             conn.execute(
                 """
-                CREATE INDEX IF NOT EXISTS idx_live_danmaku_events_uid_time
-                ON live_danmaku_events(uid, sent_at DESC);
+                CREATE TABLE IF NOT EXISTS live_danmaku_events (
+                    uid INTEGER NOT NULL,
+                    room_id TEXT,
+                    transcript_hash TEXT NOT NULL,
+                    sent_text TEXT,
+                    sent_at INTEGER NOT NULL,
+                    PRIMARY KEY(uid, transcript_hash)
+                );
                 """
             )
 
@@ -167,60 +127,6 @@ class StateStore:
             conn.execute(
                 "INSERT OR REPLACE INTO posted_dynamics(dynamic_id, posted_at) VALUES (?, ?);",
                 (dynamic_id, posted_at),
-            )
-
-    def has_delivery_side(self, item_type: str, item_key: str, side: str) -> bool:
-        column = "web_sent_at" if side == "web" else "chat_sent_at"
-        with self._connect() as conn:
-            row = conn.execute(
-                f"SELECT {column} FROM delivery_status WHERE item_type = ? AND item_key = ? LIMIT 1;",
-                (item_type, item_key),
-            ).fetchone()
-        return bool(row and int(row[0]) > 0)
-
-    def has_delivery_complete(self, item_type: str, item_key: str, desired_targets: set[str]) -> bool:
-        desired = {side for side in desired_targets if side in {"web", "chat"}}
-        if not desired:
-            return True
-
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT web_sent_at, chat_sent_at
-                FROM delivery_status
-                WHERE item_type = ? AND item_key = ?
-                LIMIT 1;
-                """,
-                (item_type, item_key),
-            ).fetchone()
-        if row is None:
-            return False
-        web_done = int(row[0]) > 0
-        chat_done = int(row[1]) > 0
-        return ("web" not in desired or web_done) and ("chat" not in desired or chat_done)
-
-    def mark_delivery_side(self, item_type: str, item_key: str, side: str, sent_at: int) -> None:
-        if side not in {"web", "chat"}:
-            raise ValueError(f"unknown side: {side}")
-
-        web_sent_at = int(sent_at) if side == "web" else 0
-        chat_sent_at = int(sent_at) if side == "chat" else 0
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO delivery_status(item_type, item_key, web_sent_at, chat_sent_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(item_type, item_key) DO UPDATE SET
-                    web_sent_at = CASE
-                        WHEN excluded.web_sent_at > 0 THEN excluded.web_sent_at
-                        ELSE delivery_status.web_sent_at
-                    END,
-                    chat_sent_at = CASE
-                        WHEN excluded.chat_sent_at > 0 THEN excluded.chat_sent_at
-                        ELSE delivery_status.chat_sent_at
-                    END;
-                """,
-                (item_type, item_key, web_sent_at, chat_sent_at),
             )
 
     def get_live_state(self, uid: int) -> bool | None:
@@ -324,138 +230,6 @@ class StateStore:
                 (uid,),
             )
 
-    def append_live_audio_segment(
-        self,
-        uid: int,
-        captured_at: int,
-        room_title: str | None,
-        room_url: str | None,
-        transcript: str,
-        file_path: str | None = None,
-    ) -> None:
-        text = str(transcript or "").strip()
-        if not text:
-            return
-        with self._connect() as conn:
-            # include file_path if provided (and column exists)
-            cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(live_audio_segments);").fetchall() if len(row) > 1}
-            if "file_path" in cols:
-                conn.execute(
-                    """
-                    INSERT INTO live_audio_segments(uid, captured_at, room_title, room_url, transcript, file_path)
-                    VALUES (?, ?, ?, ?, ?, ?);
-                    """,
-                    (int(uid), int(captured_at), room_title, room_url, text, file_path),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO live_audio_segments(uid, captured_at, room_title, room_url, transcript)
-                    VALUES (?, ?, ?, ?, ?);
-                    """,
-                    (int(uid), int(captured_at), room_title, room_url, text),
-                )
-
-    def has_live_danmaku_event(self, uid: int, transcript_hash: str) -> bool:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT 1
-                FROM live_danmaku_events
-                WHERE uid = ? AND transcript_hash = ?
-                LIMIT 1;
-                """,
-                (int(uid), str(transcript_hash)),
-            ).fetchone()
-        return row is not None
-
-    def get_latest_live_danmaku_sent_at(self, uid: int) -> int | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT sent_at
-                FROM live_danmaku_events
-                WHERE uid = ?
-                ORDER BY sent_at DESC
-                LIMIT 1;
-                """,
-                (int(uid),),
-            ).fetchone()
-        if row is None:
-            return None
-        return int(row[0])
-
-    def mark_live_danmaku_event(
-        self,
-        uid: int,
-        room_id: str | None,
-        transcript_hash: str,
-        danmaku_text: str,
-        sent_at: int,
-    ) -> None:
-        text = str(danmaku_text or "").strip()
-        if not text:
-            return
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO live_danmaku_events(
-                    uid,
-                    room_id,
-                    transcript_hash,
-                    danmaku_text,
-                    sent_at
-                ) VALUES (?, ?, ?, ?, ?);
-                """,
-                (int(uid), room_id, str(transcript_hash), text, int(sent_at)),
-            )
-
-    def delete_live_audio_segments_before(self, uid: int, before_ts: int) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "DELETE FROM live_audio_segments WHERE uid = ? AND captured_at < ?;",
-                (int(uid), int(before_ts)),
-            )
-
-    def get_recent_live_audio_segments(
-        self,
-        uid: int,
-        limit: int = 6,
-    ) -> list[tuple[int, str | None, str | None, str]]:
-        with self._connect() as conn:
-            # select file_path if available
-            cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(live_audio_segments);").fetchall() if len(row) > 1}
-            if "file_path" in cols:
-                rows = conn.execute(
-                    """
-                    SELECT captured_at, room_title, room_url, transcript, file_path
-                    FROM live_audio_segments
-                    WHERE uid = ?
-                    ORDER BY captured_at DESC, id DESC
-                    LIMIT ?;
-                    """,
-                    (int(uid), max(1, int(limit))),
-                ).fetchall()
-                return [
-                    (int(row[0]), row[1], row[2], str(row[3] or ""), row[4])
-                    for row in rows
-                ]
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT captured_at, room_title, room_url, transcript
-                    FROM live_audio_segments
-                    WHERE uid = ?
-                    ORDER BY captured_at DESC, id DESC
-                    LIMIT ?;
-                    """,
-                    (int(uid), max(1, int(limit))),
-                ).fetchall()
-                return [
-                    (int(row[0]), row[1], row[2], str(row[3] or ""))
-                    for row in rows
-                ]
-
     def has_replied_chat_message(self, fingerprint: str) -> bool:
         with self._connect() as conn:
             row = conn.execute(
@@ -537,91 +311,6 @@ class StateStore:
             return None
         return (int(row[0]), int(row[1]), str(row[2] or ""))
 
-    def get_favorability(self, sender_token: str) -> tuple[int, int]:
-        token = str(sender_token or "").strip()
-        if not token:
-            return (0, 0)
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT score, interactions
-                FROM favorability
-                WHERE sender_token = ?
-                LIMIT 1;
-                """,
-                (token,),
-            ).fetchone()
-        if row is None:
-            return (0, 0)
-        return (int(row[0]), int(row[1]))
-
-    def update_favorability(
-        self,
-        sender_token: str,
-        delta: int,
-        updated_at: int,
-        min_score: int | None = None,
-        max_score: int | None = None,
-    ) -> tuple[int, int]:
-        token = str(sender_token or "").strip()
-        if not token:
-            return (0, 0)
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT score, interactions
-                FROM favorability
-                WHERE sender_token = ?
-                LIMIT 1;
-                """,
-                (token,),
-            ).fetchone()
-            score = int(row[0]) if row else 0
-            interactions = int(row[1]) if row else 0
-            score += int(delta)
-            interactions += 1
-            if min_score is not None:
-                score = max(int(min_score), score)
-            if max_score is not None:
-                score = min(int(max_score), score)
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO favorability(sender_token, score, interactions, updated_at)
-                VALUES (?, ?, ?, ?);
-                """,
-                (token, int(score), int(interactions), int(updated_at)),
-            )
-        return (int(score), int(interactions))
-
-    def set_favorability(
-        self,
-        sender_token: str,
-        score: int,
-        updated_at: int,
-    ) -> tuple[int, int]:
-        token = str(sender_token or "").strip()
-        if not token:
-            return (0, 0)
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT interactions
-                FROM favorability
-                WHERE sender_token = ?
-                LIMIT 1;
-                """,
-                (token,),
-            ).fetchone()
-            interactions = int(row[0]) if row else 0
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO favorability(sender_token, score, interactions, updated_at)
-                VALUES (?, ?, ?, ?);
-                """,
-                (token, int(score), int(interactions), int(updated_at)),
-            )
-        return (int(score), int(interactions))
-
     def has_daily_schedule_posted(self, post_date: str) -> bool:
         with self._connect() as conn:
             row = conn.execute(
@@ -652,3 +341,81 @@ class StateStore:
         for row in rows:
             out.append((int(row[0]), int(row[1]), str(row[2] or "")))
         return out
+
+    # ── live_audio_segments ──
+
+    def append_live_audio_segment(
+        self,
+        uid: int,
+        captured_at: int,
+        room_title: str | None,
+        room_url: str | None,
+        transcript: str,
+        file_path: str | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_audio_segments(uid, captured_at, room_title, room_url, transcript, file_path)
+                VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (uid, int(captured_at), room_title, room_url, transcript, file_path),
+            )
+
+    def get_recent_live_audio_segments(self, uid: int, limit: int = 6) -> list[tuple]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT captured_at, room_title, room_url, transcript, file_path
+                FROM live_audio_segments
+                WHERE uid = ?
+                ORDER BY captured_at DESC
+                LIMIT ?;
+                """,
+                (uid, max(1, int(limit))),
+            ).fetchall()
+        return rows
+
+    def delete_live_audio_segments_before(self, uid: int, before_ts: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM live_audio_segments WHERE uid = ? AND captured_at < ?;",
+                (uid, int(before_ts)),
+            )
+
+    # ── live_danmaku_events ──
+
+    def has_live_danmaku_event(self, uid: int, transcript_hash: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM live_danmaku_events WHERE uid = ? AND transcript_hash = ? LIMIT 1;",
+                (uid, transcript_hash),
+            ).fetchone()
+        return row is not None
+
+    def mark_live_danmaku_event(
+        self,
+        uid: int,
+        room_id: str | None,
+        transcript_hash: str,
+        sent_text: str,
+        sent_at: int,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO live_danmaku_events(uid, room_id, transcript_hash, sent_text, sent_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (uid, room_id, transcript_hash, sent_text, int(sent_at)),
+            )
+
+    def get_latest_live_danmaku_sent_at(self, uid: int) -> int | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(sent_at) FROM live_danmaku_events WHERE uid = ?;",
+                (uid,),
+            ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return int(row[0])

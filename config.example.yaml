@@ -9,6 +9,9 @@ bilibili_uids:
 # 可选：B 站 Cookie（建议至少包含 SESSDATA；用于降低 412 风控概率）
 bilibili_cookie: ""
 
+# 消息投递平台：tieba / qq_onebot
+delivery_platform: "qq_onebot"
+
 # 贴吧吧名（例如："python"）
 tieba_name: "吧名"
 
@@ -46,6 +49,9 @@ live_offline_push_template: "作者：{author}\n时间点：{time_only}\n\n下�
 
 # 是否启用动态轮询抓取（关闭后不抓取新动态）
 enable_dynamic_polling: true
+
+# 是否仅推送启动之后的动态（首次运行建立基线，避免补发旧动态）
+enable_dynamic_startup_baseline: true
 
 # 群聊 AI 自动回复（识别前缀消息，如 QM 你好）
 enable_ai_reply: false
@@ -230,6 +236,18 @@ android_send_tap_rx: null
 android_send_tap_ry: null
 tieba_app_package: "com.baidu.tieba"
 tieba_app_activity: "com.baidu.tieba.tblauncher.MainTabActivity"
+
+# QQ OneBot 配置（delivery_platform=qq_onebot 时生效）
+# 常见 URL 示例：
+# - NapCat HTTP: http://127.0.0.1:3000
+# - go-cqhttp HTTP: http://127.0.0.1:5700
+qq_onebot_url: "http://127.0.0.1:3000"
+qq_onebot_access_token: null
+# 二选一：群消息优先；若未设置群号则走私聊
+qq_group_id: null
+qq_user_id: null
+qq_http_timeout_sec: 10
+qq_max_chunk_chars: 300
 
 # SQLite 数据库文件
 sqlite_path: "state.db"

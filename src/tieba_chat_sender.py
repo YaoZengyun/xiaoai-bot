@@ -2,13 +2,9 @@ from __future__ import annotations
 
 import io
 import hashlib
-import os
-from pathlib import Path
 import re
-import shutil
 import socket
 import subprocess
-import threading
 import time
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -17,19 +13,6 @@ import xml.etree.ElementTree as ET
 
 class TiebaChatError(RuntimeError):
     pass
-
-
-_APPIUM_SERVER_LOCK = threading.Lock()
-_APPIUM_SERVER_PROCS: dict[str, subprocess.Popen[str]] = {}
-
-
-def _extract_reconnect_targets(adb_output: str) -> list[str]:
-    targets: list[str] = []
-    for match in re.finditer(r"reconnecting\s+([\w.-]+)", adb_output or "", flags=re.IGNORECASE):
-        target = match.group(1).strip()
-        if target and target not in targets:
-            targets.append(target)
-    return targets
 
 
 def _is_uia2_instrumentation_crash_error(err: Exception) -> bool:
@@ -55,43 +38,6 @@ def _ensure_appium_imports():
         raise TiebaChatError(
             "未安装 Appium Python 客户端，请先执行: pip install -r requirements.tieba.txt"
         ) from e
-
-
-def _resolve_adb_path(adb_path: Optional[str]) -> Optional[str]:
-    raw = (adb_path or "").strip().strip('"')
-    if raw:
-        p = Path(raw).expanduser()
-        if p.is_file():
-            return str(p)
-
-    which_adb = shutil.which("adb")
-    if which_adb:
-        return which_adb
-
-    for env in ["ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SDK_HOME"]:
-        base = os.environ.get(env)
-        if not base:
-            continue
-        candidate = Path(base) / "platform-tools" / "adb.exe"
-        if candidate.is_file():
-            return str(candidate)
-
-    # LDPlayer / 雷电模拟器常见路径
-    candidates = [
-        r"C:\Program Files\LDPlayer\LDPlayer9\adb.exe",
-        r"C:\Program Files (x86)\LDPlayer\LDPlayer9\adb.exe",
-        r"C:\Program Files\LDPlayer\LDPlayer4\adb.exe",
-        r"C:\Program Files (x86)\LDPlayer\LDPlayer4\adb.exe",
-        r"C:\Program Files\ldplayerbox\adb.exe",
-        r"C:\Program Files (x86)\ldplayerbox\adb.exe",
-        r"C:\Program Files\DNPlayerExt2\adb.exe",
-        r"C:\Program Files (x86)\DNPlayerExt2\adb.exe",
-    ]
-    for path in candidates:
-        if Path(path).is_file():
-            return path
-
-    return None
 
 
 def _parse_host_port_from_url(url: str) -> tuple[str, int]:
@@ -122,81 +68,6 @@ def _format_appium_unreachable_error(appium_server_url: str, detail: str) -> str
         "可使用命令 appium --address 127.0.0.1 --port 4723 启动。"
         f" 原始错误：{detail}"
     )
-
-
-def _resolve_windows_command(command_names: list[str]) -> tuple[list[str] | None, str | None]:
-    for command_name in command_names:
-        resolved = shutil.which(command_name)
-        if not resolved:
-            continue
-        if os.name == "nt" and Path(resolved).suffix.lower() in {".bat", ".cmd"}:
-            return ["cmd", "/c", resolved], resolved
-        return [resolved], resolved
-    return None, None
-
-
-def _build_appium_start_args(appium_server_url: str) -> tuple[list[str] | None, str | None]:
-    host, port = _parse_host_port_from_url(appium_server_url)
-
-    appium_base_cmd, appium_cmd_path = _resolve_windows_command(["appium", "appium.cmd", "appium.exe"])
-    if appium_base_cmd is not None:
-        return appium_base_cmd + ["--address", host, "--port", str(port)], appium_cmd_path
-
-    npx_base_cmd, npx_cmd_path = _resolve_windows_command(["npx", "npx.cmd", "npx.exe"])
-    if npx_base_cmd is not None:
-        return npx_base_cmd + ["appium", "--address", host, "--port", str(port)], npx_cmd_path
-
-    return None, None
-
-
-def _ensure_appium_server_running(appium_server_url: str, startup_timeout_sec: float = 30.0) -> Optional[str]:
-    if _check_appium_server_reachable(appium_server_url, timeout_sec=0.8) is None:
-        return None
-
-    deadline = time.time() + max(5.0, float(startup_timeout_sec))
-
-    with _APPIUM_SERVER_LOCK:
-        proc = _APPIUM_SERVER_PROCS.get(appium_server_url)
-        if proc is None or proc.poll() is not None:
-            if proc is not None:
-                _APPIUM_SERVER_PROCS.pop(appium_server_url, None)
-
-            args, _ = _build_appium_start_args(appium_server_url)
-            if args is None:
-                return (
-                    "未找到可用的 Appium 启动命令。请先安装 Node.js 与 Appium，"
-                    "或将 appium/npx 加入 PATH 后重试。"
-                )
-
-            try:
-                create_no_window = 0x08000000 if os.name == "nt" else 0
-                env = os.environ.copy()
-                env["PYTHONUTF8"] = "1"
-                env["PYTHONIOENCODING"] = "utf-8"
-                proc = subprocess.Popen(
-                    args,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    cwd=str(Path(__file__).resolve().parent.parent),
-                    env=env,
-                    creationflags=create_no_window,
-                )
-                _APPIUM_SERVER_PROCS[appium_server_url] = proc
-            except Exception as e:
-                return f"启动 Appium 失败：{e}"
-
-    while time.time() < deadline:
-        if _check_appium_server_reachable(appium_server_url, timeout_sec=0.8) is None:
-            return None
-        with _APPIUM_SERVER_LOCK:
-            proc = _APPIUM_SERVER_PROCS.get(appium_server_url)
-        if proc is not None and proc.poll() is not None:
-            with _APPIUM_SERVER_LOCK:
-                _APPIUM_SERVER_PROCS.pop(appium_server_url, None)
-            return f"Appium 进程已退出，退出码：{proc.returncode}"
-        time.sleep(0.5)
-
-    return _check_appium_server_reachable(appium_server_url, timeout_sec=0.8) or "Appium 启动超时"
 
 
 def _is_appium_connection_refused_error(err: Exception) -> bool:
@@ -239,47 +110,6 @@ def _list_adb_online_devices(adb_path: Optional[str]) -> list[str]:
     return devices
 
 
-def _adb_connect_device(adb_path: Optional[str], target: str) -> bool:
-    adb_cmd = (adb_path or "adb").strip()
-    if not adb_cmd:
-        adb_cmd = "adb"
-    try:
-        p = subprocess.run(
-            [adb_cmd, "connect", target],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            timeout=12,
-        )
-    except Exception:
-        return False
-
-    out = f"{p.stdout or ''}\n{p.stderr or ''}".lower()
-    if p.returncode == 0 and any(mark in out for mark in ["connected to", "already connected to", "already connected"]):
-        return True
-    return p.returncode == 0 and target in out
-
-
-def _run_adb_command(adb_path: Optional[str], args: list[str], timeout_sec: int = 12) -> tuple[int, str]:
-    adb_cmd = (adb_path or "adb").strip()
-    if not adb_cmd:
-        adb_cmd = "adb"
-    try:
-        p = subprocess.run(
-            [adb_cmd, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-        )
-    except Exception as e:
-        return (1, str(e))
-    out = (p.stdout or "") + (p.stderr or "")
-    return (int(p.returncode), out.strip())
-
-
 def _ensure_adb_server_started(adb_path: Optional[str]) -> None:
     adb_cmd = (adb_path or "adb").strip()
     if not adb_cmd:
@@ -317,42 +147,21 @@ def _pick_available_device(target: Optional[str], online: list[str]) -> Optional
 
 
 def _ensure_device_ready_for_appium(adb_path: Optional[str], udid: Optional[str], wait_sec: int = 20) -> Optional[str]:
-    resolved_adb_path = _resolve_adb_path(adb_path) or adb_path
-    _ensure_adb_server_started(resolved_adb_path)
+    _ensure_adb_server_started(adb_path)
     target = (udid or "").strip()
     deadline = time.time() + max(3, int(wait_sec))
-    fallback_targets: list[str] = []
-
-    if target and (target.startswith("127.0.0.1:") or target.startswith("localhost:")):
-        _adb_connect_device(resolved_adb_path, target)
 
     while time.time() < deadline:
-        online = _list_adb_online_devices(resolved_adb_path)
+        online = _list_adb_online_devices(adb_path)
         chosen = _pick_available_device(target, online)
         if chosen:
             return chosen
         time.sleep(1.0)
 
-    online = _list_adb_online_devices(resolved_adb_path)
+    online = _list_adb_online_devices(adb_path)
     chosen = _pick_available_device(target, online)
     if chosen:
         return chosen
-
-    if target and (target.startswith("127.0.0.1:") or target.startswith("localhost:")):
-        rc, out = _run_adb_command(resolved_adb_path or "adb", ["reconnect", "offline"], timeout_sec=12)
-        if out:
-            fallback_targets.extend(_extract_reconnect_targets(out))
-        if _adb_connect_device(resolved_adb_path, target):
-            online = _list_adb_online_devices(resolved_adb_path)
-            chosen = _pick_available_device(target, online)
-            if chosen:
-                return chosen
-        for fallback_target in fallback_targets:
-            if fallback_target and fallback_target.startswith("emulator-"):
-                chosen = _pick_available_device(fallback_target, online)
-                if chosen:
-                    return chosen
-                return fallback_target
 
     if target:
         extra_hint = ""
@@ -962,8 +771,6 @@ def read_latest_prefixed_chat_message(
     from appium import webdriver  # type: ignore[import-not-found]
     from appium.options.android import UiAutomator2Options  # type: ignore[import-not-found]
 
-    adb_path = _resolve_adb_path(adb_path) or adb_path
-
     trigger = (prefix or "").strip()
     keywords = [k.strip() for k in (extra_keywords or []) if (k or "").strip()]
     if (not trigger) and (not keywords):
@@ -982,7 +789,7 @@ def read_latest_prefixed_chat_message(
     if not use_ui_fallback:
         return None
 
-    reachability_error = _ensure_appium_server_running(appium_server_url)
+    reachability_error = _check_appium_server_reachable(appium_server_url)
     if reachability_error:
         raise TiebaChatError(_format_appium_unreachable_error(appium_server_url, reachability_error))
 
@@ -1083,8 +890,6 @@ def read_latest_repeating_chat_message(
     (fingerprint, repeated_message, latest_sender_id_or_none, repeat_count)
     """
     threshold = max(3, int(min_repeat or 3))
-
-    adb_path = _resolve_adb_path(adb_path) or adb_path
 
     # 优先用 ADB UI dump，避免频繁拉起 Appium 会话。
     active_udid = _ensure_device_ready_for_appium(adb_path=adb_path, udid=udid, wait_sec=20)
@@ -1312,7 +1117,6 @@ def export_visible_chat_messages(
 
     返回 [(sender_id, message_text), ...]。
     """
-    adb_path = _resolve_adb_path(adb_path) or adb_path
     # 用户名-消息配对优先依赖 ADB 的 UI dump，避免 Appium instrumentation 崩溃导致错配。
     active_udid = _ensure_device_ready_for_appium(adb_path=adb_path, udid=udid, wait_sec=20)
 
@@ -1331,7 +1135,7 @@ def export_visible_chat_messages(
     from appium import webdriver  # type: ignore[import-not-found]
     from appium.options.android import UiAutomator2Options  # type: ignore[import-not-found]
 
-    reachability_error = _ensure_appium_server_running(appium_server_url)
+    reachability_error = _check_appium_server_reachable(appium_server_url)
     if reachability_error:
         raise TiebaChatError(
             "读取聊天消息列表失败：ADB 未识别到可配对数据，且 Appium 不可达。"
@@ -1413,9 +1217,7 @@ def export_visible_screen_texts(
     from appium import webdriver  # type: ignore[import-not-found]
     from appium.options.android import UiAutomator2Options  # type: ignore[import-not-found]
 
-    adb_path = _resolve_adb_path(adb_path) or adb_path
-
-    reachability_error = _ensure_appium_server_running(appium_server_url)
+    reachability_error = _check_appium_server_reachable(appium_server_url)
     if reachability_error:
         raise TiebaChatError(_format_appium_unreachable_error(appium_server_url, reachability_error))
 
@@ -1523,9 +1325,7 @@ def send_chat_message(
     if not message.strip():
         raise TiebaChatError("消息内容为空。")
 
-    adb_path = _resolve_adb_path(adb_path) or adb_path
-
-    reachability_error = _ensure_appium_server_running(appium_server_url)
+    reachability_error = _check_appium_server_reachable(appium_server_url)
     if reachability_error:
         raise TiebaChatError(_format_appium_unreachable_error(appium_server_url, reachability_error))
 
@@ -1554,15 +1354,12 @@ def send_chat_message(
             break
         except Exception as e:
             last_create_err = e
+            if _is_appium_connection_refused_error(e):
+                raise TiebaChatError(_format_appium_unreachable_error(appium_server_url, str(e))) from e
             if _is_uia2_instrumentation_crash_error(e) and attempt < 2:
                 _force_stop_app_by_adb(adb_path, active_udid, app_package)
                 time.sleep(0.8 + attempt * 0.6)
                 continue
-            if _is_appium_connection_refused_error(e) and attempt < 2:
-                time.sleep(0.8 + attempt * 0.6)
-                continue
-            if _is_appium_connection_refused_error(e):
-                raise TiebaChatError(_format_appium_unreachable_error(appium_server_url, str(e))) from e
             if attempt < 2:
                 time.sleep(0.8 + attempt * 0.6)
                 continue
